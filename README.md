@@ -43,6 +43,14 @@ Use Console to select talkgroups, transmit with push-to-talk (PTT), send alert t
 
 Local encryption keys and RID aliases are optional. For local keys, use an encrypted `.ekc` container, not a clear key file. Console prompts for its password and protects the saved password with your Windows account. FNE-supplied keys can be used without a local container. See [Encryption Keys](dvmconsole/Docs/Getting%20Started/03-Configurations/02-Encryption%20Keys.md) for supported containers, algorithms, and setup, or [RID Aliases](dvmconsole/Docs/Getting%20Started/03-Configurations/03-RID%20Aliases.md) for friendly radio names.
 
+### Windows on ARM64
+
+1. Build dvmvocoder for ARM64 (`cmake -S dvmvocoder -B build -A ARM64` then `cmake --build build --config Release`).
+2. Copy the resulting `libvocoder.dll` to `dvmconsole\Native\ARM64\` (it is copied next to the exe on build and publish).
+3. Select "ARM64" as the platform in Visual Studio, or run `dotnet publish dvmconsole\DVMConsole.csproj -c Release -r win-arm64 --self-contained true`.
+
+The external AMBE.DLL (DVSI USB-3000) interface is 32-bit x86 only and is automatically disabled in ARM64 and x64 builds, even if the DLL is present.
+
 ## Documentation
 
 The same documentation is also built into the app under `Help > Documentation`.

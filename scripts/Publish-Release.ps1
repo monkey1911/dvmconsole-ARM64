@@ -13,9 +13,11 @@ directory before distributing it. Use a separate extracted copy for testing.
 param(
     [Parameter(Mandatory = $true)]
     [string]$VocoderSourceDirectory,
-    [ValidateSet('x86', 'x64')]
+    [ValidateSet('x86', 'x64', 'ARM64')]
     [string]$Architecture = 'x86',
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    # The x86 AmbeHost.exe helper, shipped in x64 and ARM64 packages so they can use AMBE.DLL.
+    [string]$AmbeHostPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,10 +49,14 @@ $build = Join-Path $output 'build'
     "-p:OutputPath=$build" "-p:PublishDir=$publish" "-p:VocoderSourceDirectory=$native\." `
     --verbosity minimal
 if ($LASTEXITCODE -ne 0) { throw 'Release publish failed; no ZIP was created.' }
+if ($AmbeHostPath) {
+    Copy-Item -LiteralPath (Resolve-Path -LiteralPath $AmbeHostPath).Path -Destination (Join-Path $publish 'AmbeHost.exe')
+}
 
 # Runtime DLLs come only from the dependency manifest and the required native
 # library. Other content must match a named source file, never a runtime profile.
 $required = @('DVMConsole.exe', 'DVMConsole.deps.json', 'DVMConsole.runtimeconfig.json', 'libvocoder.dll')
+if ($AmbeHostPath) { $required += 'AmbeHost.exe' }
 $deps = Get-Content -LiteralPath (Join-Path $publish 'DVMConsole.deps.json') -Raw | ConvertFrom-Json
 foreach ($target in $deps.targets.PSObject.Properties.Value) {
     foreach ($library in $target.PSObject.Properties.Value) {
@@ -106,7 +112,7 @@ try {
     $reader.BaseStream.Position = 0x3c
     $reader.BaseStream.Position = $reader.ReadInt32()
     if ($reader.ReadUInt32() -ne 0x4550) { throw 'Invalid Console apphost PE header.' }
-    $expectedMachine = if ($Architecture -eq 'x86') { 0x14c } else { 0x8664 }
+    $expectedMachine = switch ($Architecture) { 'x86' { 0x14c } 'ARM64' { 0xaa64 } default { 0x8664 } }
     if ($reader.ReadUInt16() -ne $expectedMachine) { throw 'Console apphost architecture mismatch.' }
 }
 finally { $reader.Dispose() }

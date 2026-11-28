@@ -22,10 +22,10 @@
       <Code Type="Method" Language="cs"><![CDATA[
       public override bool Execute()
       {
-        ushort expected = Architecture == "x86" ? (ushort)0x014c : (ushort)0x8664;
-        if (Architecture != "x86" && Architecture != "x64")
+        ushort expected = Architecture == "x86" ? (ushort)0x014c : Architecture == "ARM64" ? (ushort)0xaa64 : (ushort)0x8664;
+        if (Architecture != "x86" && Architecture != "x64" && Architecture != "ARM64")
         {
-            Log.LogError("Console native runtime requires an explicit x86 or x64 target.");
+            Log.LogError("Console native runtime requires an explicit x86, x64 or ARM64 target.");
             return false;
         }
         foreach (var file in Files)
