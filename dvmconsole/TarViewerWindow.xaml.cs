@@ -69,7 +69,7 @@ namespace dvmconsole
         }
 
         public IReadOnlyList<string> DirectionFilters { get; } = new[] { "All", "RX", "TX" };
-        public IReadOnlyList<string> ProtocolFilters { get; } = new[] { "All", "P25", "DMR" };
+        public IReadOnlyList<string> ProtocolFilters { get; } = new[] { "All", "P25", "DMR", "NXDN", "Analog" };
         public IReadOnlyList<string> EncryptionFilters { get; } = new[] { "All", "Clear", "Encrypted" };
 
         private readonly TarManager tarManager;
@@ -255,9 +255,14 @@ namespace dvmconsole
             if (string.Equals(currentPlaybackPath, item.Metadata.FilePath, StringComparison.OrdinalIgnoreCase))
                 StopPlayback();
 
-            tarManager.DeleteRecording(item.Metadata);
+            bool deleted = tarManager.DeleteRecording(item.Metadata, out string errorMessage);
             RefreshRecordings();
-            SetStatus("Recording deleted.");
+            SetStatus(deleted ? "Recording deleted." : errorMessage);
+            if (!deleted)
+            {
+                System.Windows.MessageBox.Show(errorMessage, "Delete TAR Recording",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
 
         private void ClearFilters_Click(object sender, RoutedEventArgs e)

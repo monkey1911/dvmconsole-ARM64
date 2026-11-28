@@ -84,6 +84,7 @@ namespace dvmconsole.Controls
         private bool isRxOnly;
         private bool isEncryptionSelectable;
         private bool isSelected;
+        private volatile bool isEnabledForTransmit = true;
         private bool forceHidePttButton;
         private ResourceCardSize cardSize = ResourceCardSize.Normal;
 
@@ -92,6 +93,7 @@ namespace dvmconsole.Controls
         private string indicatorIconSource = "/dvmconsole;component/Assets/patch_edit_off.png";
         private Visibility indicatorIconVisibility = Visibility.Collapsed;
         private string indicatorIconToolTip = "Member of one or more patch groups";
+        private string patchIndicatorToolTip;
         private Visibility tarIndicatorVisibility = Visibility.Collapsed;
         private string tarIndicatorToolTip = "TAR recording enabled for this channel";
         private Visibility selectableEncryptionVisibility = Visibility.Collapsed;
@@ -143,6 +145,12 @@ namespace dvmconsole.Controls
         public MBEToneDetector ToneDetector = new MBEToneDetector();
 
         public P25Crypto Crypter = new P25Crypto();
+        // Transmit MI belongs to one stream and must not share receive synchronization state.
+        internal readonly byte[] P25TxMi = new byte[P25Defines.P25_MI_LENGTH];
+        internal uint P25CryptoStreamId;
+        internal uint P25FailedStreamId;
+        internal readonly object P25Sync = new();
+        internal uint P25EndedStreamId;
         internal P25ReceiveCrypto ReceiveCrypto { get; } = new();
 
         /// <summary>
@@ -150,6 +158,11 @@ namespace dvmconsole.Controls
         /// </summary>
         internal Codeplug.Channel ConfiguredChannel { get; }
         internal bool IsLocalPlayback => ConfiguredChannel == null;
+        /// <summary>
+        /// UI-maintained enabled state for audio workers, including inherited disables.
+        /// Avoid reading WPF IsEnabled from capture or encoding threads.
+        /// </summary>
+        internal bool IsEnabledForTransmit => isEnabledForTransmit;
         internal string ResourceSystemName => ConfiguredChannel?.System ?? MainWindow.PLAYBACKSYS;
 
         private bool pttToggleMode = false;
@@ -525,12 +538,18 @@ namespace dvmconsole.Controls
         }
 
         /// <summary>
-        /// Flag indicating whether this resource belongs to at least one patch group.
+        /// Flag indicating whether this resource belongs to at least one patch group on this console.
         /// </summary>
         public bool IsPatchGroupMember { get; private set; }
 
         /// <summary>
-        /// Flag indicating whether this resource belongs to at least one enabled patch group.
+        /// Flag indicating whether another console reports an active patch containing this resource (FNE patch
+        /// status registry).
+        /// </summary>
+        public bool IsPatchedRemotely { get; private set; }
+
+        /// <summary>
+        /// Flag indicating whether this resource belongs to at least one enabled patch group on this console.
         /// </summary>
         public bool IsPatchGroupActive
         {
@@ -781,6 +800,11 @@ namespace dvmconsole.Controls
         public uint TxStreamId { get; internal set; }
 
         /// <summary>
+        /// Stream owned by automatic patch forwarding, separate from operator/group PTT.
+        /// </summary>
+        internal uint PatchForwardStreamId { get; set; }
+
+        /// <summary>
         /// 
         /// </summary>
         public uint PeerId { get; set; }
@@ -793,6 +817,7 @@ namespace dvmconsole.Controls
         /// Exact history rows belonging to the current received call.
         /// </summary>
         internal ReceivedCallHistory RxHistory { get; set; }
+        internal ReceiveCallState RxCall { get; } = new ReceiveCallState();
 
         /*
         ** Methods
@@ -900,6 +925,8 @@ namespace dvmconsole.Controls
         {
             ConfiguredChannel = channel;
             InitializeComponent();
+            isEnabledForTransmit = IsEnabled;
+            IsEnabledChanged += (_, e) => isEnabledForTransmit = (bool)e.NewValue;
 
             this.InternalID = ChannelIdx;
             ChannelIdx++;
@@ -969,7 +996,12 @@ namespace dvmconsole.Controls
             {
                 ExternalVocoderEnabled = true;
                 ExtFullRateVocoder = new AmbeVocoder();
-                ExtHalfRateVocoder = new AmbeVocoder(false);
+                try { ExtHalfRateVocoder = new AmbeVocoder(false); }
+                catch
+                {
+                    ExtFullRateVocoder.Dispose();
+                    throw;
+                }
             }
         }
 
@@ -1530,8 +1562,13 @@ namespace dvmconsole.Controls
 
         /// <summary>
         /// Updates the top-right indicator icon based on current state.
-        /// Multi-select takes priority over patch membership.
         /// </summary>
+        /// <remarks>
+        /// Multi-select membership takes priority. Otherwise, in order: an enabled patch group on this console shows
+        /// the patch enabled icon; an active patch reported by another console through the FNE patch status registry
+        /// shows the remote patch icon; patch groups on this console that are all disabled show the patch disabled
+        /// icon; with no patches anywhere the icon is hidden.
+        /// </remarks>
         private void UpdateIndicatorIcon()
         {
             Dispatcher.Invoke(() =>
@@ -1542,14 +1579,26 @@ namespace dvmconsole.Controls
                     IndicatorIconToolTip = "Member of the current multi-select group";
                     IndicatorIconVisibility = Visibility.Visible;
                 }
-                else if (IsPatchGroupMember)
+                else if (IsPatchGroupActive || IsPatchedRemotely || IsPatchGroupMember)
                 {
-                    IndicatorIconSource = IsPatchGroupActive
-                        ? "/dvmconsole;component/Assets/patch_edit_on.png"
-                        : "/dvmconsole;component/Assets/patch_edit_off.png";
-                    IndicatorIconToolTip = IsPatchGroupActive
-                        ? "Member of one or more enabled patch groups"
-                        : "Member of one or more patch groups";
+                    string defaultToolTip;
+                    if (IsPatchGroupActive)
+                    {
+                        IndicatorIconSource = "/dvmconsole;component/Assets/patch_edit_on.png";
+                        defaultToolTip = "Member of one or more enabled patch groups";
+                    }
+                    else if (IsPatchedRemotely)
+                    {
+                        IndicatorIconSource = "/dvmconsole;component/Assets/patch_remote_on.png";
+                        defaultToolTip = "Patched by another console";
+                    }
+                    else
+                    {
+                        IndicatorIconSource = "/dvmconsole;component/Assets/patch_edit_off.png";
+                        defaultToolTip = "Member of one or more patch groups";
+                    }
+
+                    IndicatorIconToolTip = !string.IsNullOrWhiteSpace(patchIndicatorToolTip) ? patchIndicatorToolTip : defaultToolTip;
                     IndicatorIconVisibility = Visibility.Visible;
                 }
                 else
@@ -1562,11 +1611,16 @@ namespace dvmconsole.Controls
         /// <summary>
         /// Sets the patch membership indicator state for this resource.
         /// </summary>
-        /// <param name="isMember"></param>
-        public void SetPatchMembershipIndicator(bool isMember, bool isActive = false)
+        /// <param name="isMember">Member of at least one patch group on this console.</param>
+        /// <param name="isActive">Member of at least one enabled patch group on this console.</param>
+        /// <param name="toolTip">Patch details to show on hover, or null for the default text.</param>
+        /// <param name="isPatchedRemotely">Another console reports an active patch containing this resource.</param>
+        public void SetPatchMembershipIndicator(bool isMember, bool isActive = false, string toolTip = null, bool isPatchedRemotely = false)
         {
             IsPatchGroupMember = isMember;
             IsPatchGroupActive = isMember && isActive;
+            IsPatchedRemotely = isPatchedRemotely;
+            patchIndicatorToolTip = toolTip;
             UpdateIndicatorIcon();
         }
 
@@ -1642,8 +1696,6 @@ namespace dvmconsole.Controls
             if (!pttToggleMode)
                 SetPttInput(mousePttInput, false);
         }
-
-        private bool HasPendingPttRelease => pendingPttReleaseCts != null;
 
         private void CancelPendingPttRelease()
         {
@@ -1800,32 +1852,6 @@ namespace dvmconsole.Controls
                 return;
 
             callHistoryWindow.Show();
-        }
-
-        /// <summary>
-        /// 
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-        private void PttButton_MouseEnter(object sender, System.Windows.Input.MouseEventArgs e)
-        {
-            if (!IsSelected || PttState || PatchForwardingTxState)
-                return;
-
-            ((Button)sender).Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FF3FA0FF"));
-        }
-
-        /// <summary>
-        /// 
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-        private void PttButton_MouseLeave(object sender, System.Windows.Input.MouseEventArgs e)
-        {
-            if (!IsSelected || PttState || PatchForwardingTxState)
-                return;
-
-            ((Button)sender).Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FFDDDDDD"));
         }
     } // public partial class ChannelBox : UserControl, INotifyPropertyChanged
 } // namespace dvmconsole.Controls

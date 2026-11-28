@@ -25,6 +25,10 @@ Use **Configuration** to choose the recording folder and decide which talkgroups
 
 TAR records per-call audio, not one long continuous file.
 
+For P25, DMR, and NXDN, a source RID change starts a separate call in TAR and call history, even if the upstream source reuses its stream ID. Analog calls retain late RID updates, such as a post-transmission MDC ID, in the same recording and history entry.
+
+Enabling TAR during a call records from that point onward and links the recording to the existing history entry.
+
 It can record:
 
 - received call audio on TAR-enabled talkgroups
@@ -64,14 +68,14 @@ If the folder does not exist, the console creates it when TAR settings are saved
 In the TAR Configuration window:
 
 - channels are grouped by console tab
-- each row is keyed by TGID
+- each row is keyed by system and TGID; the same TGID on another system is separate
 - check **Record** to enable TAR on that talkgroup
 - set **Keep Days** for retention
 - optionally enter ignored subscriber IDs in **Ignore RIDs**
 
 Right-click a **Record** cell and choose **Fill Up** or **Fill Down** to copy its checked or unchecked value to the rows above or below in the current tab. This follows the displayed sort order and leaves retention and ignored RIDs unchanged. Matching resources in other tabs stay synchronized. Click **Save** to apply the changes.
 
-After TAR is enabled for a talkgroup, the operator must still select that resource on the main console for TAR to record live activity on it.
+After TAR is enabled for a talkgroup, you must still select that resource on the main console for TAR to record live activity on it.
 
 Ignored subscriber IDs are useful for excluding known announcement or non-essential sources from TAR on a specific talkgroup.
 
@@ -115,7 +119,7 @@ Default columns:
 Use the **Columns** button in the TAR Viewer to show or hide additional fields such as:
 
 - Direction
-- Protocol
+- Protocol (All, P25, DMR, NXDN, or Analog)
 - System
 - Encryption
 
@@ -168,12 +172,12 @@ Use **Clear Filters** to reset the current filter set.
 
 TAR retention is real file cleanup.
 
-For each TAR-enabled talkgroup, **Keep Days** controls how long recordings are kept on disk.
+For each configured system/talkgroup resource, **Keep Days** controls how long recordings are kept on disk.
 
 Behavior:
 
 - TAR scans saved recording metadata
-- TAR checks the current configured retention for that TGID
+- TAR checks the current configured retention for that system and TGID
 - if a recording is older than the allowed age, TAR deletes:
   - the `.wav` audio file
   - the matching `.json` metadata file
@@ -182,13 +186,25 @@ Important notes:
 
 - `0` days means keep recordings indefinitely
 - retention is based on the recording end time in UTC
-- cleanup uses the **current** TAR config for that TGID at cleanup time
+- cleanup uses the **current** TAR config for that system and TGID at cleanup time
+- disabling **Record** stops new recordings; it does not change **Keep Days** or pause cleanup of existing recordings
+- to keep existing recordings indefinitely, set **Keep Days** to `0`
 - if you later shorten retention for a talkgroup, older existing recordings for that talkgroup can be deleted on the next cleanup pass
 
 Cleanup runs when:
 
 - TAR configuration is saved
 - the console loads a codeplug and TAR initializes
+
+Recordings are resolved from matching `.json` and `.wav` files in the current TAR folder,
+not from an old absolute path saved inside the metadata. When copying or moving a library,
+keep each pair together. A copied cache does not authorize access to the original library.
+Linked files and folders (including directory junctions) are excluded from library access.
+
+If a recording cannot be deleted, TAR reports the failure and keeps the remaining entry
+available for retry. If only the metadata remains after a partial deletion, audio playback
+is unavailable, but deletion can be retried after the file lock or access problem is resolved.
+Console shutdown waits for pending recordings to finish saving before TAR cleanup completes.
 
 ---
 

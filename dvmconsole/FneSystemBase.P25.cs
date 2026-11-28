@@ -65,14 +65,15 @@ namespace dvmconsole
         /// <param name="srcId"></param>
         /// <param name="dstId"></param>
         /// <param name="grantDemand"></param>
-        /// <param name="callTerm"></param>
-        public void SendP25TDU(uint srcId, uint dstId, bool grantDemand = false)
+        /// <param name="streamId">Voice stream being ended; zero retains FNECore's default stream behavior.</param>
+        public void SendP25TDU(uint srcId, uint dstId, bool grantDemand = false, uint streamId = 0)
         {
             RemoteCallData callData = new RemoteCallData()
             {
                 SrcId = srcId,
                 DstId = dstId,
-                LCO = P25Defines.LC_GROUP
+                LCO = P25Defines.LC_GROUP,
+                TxStreamID = streamId
             };
 
             if (grantDemand)
@@ -466,19 +467,10 @@ namespace dvmconsole
         {
             DateTime pktTime = DateTime.Now;
 
-            // TODO: Handle TSBKs
             if (e.DUID == P25DUID.TSDU)
             {
-                byte lco = e.Data[4];
-
-                switch (lco)
-                {
-                    case P25Defines.TSBK_IOSP_ACK_RSP:
-                        break;
-
-                    case P25Defines.TSBK_IOSP_CALL_ALRT:
-                        break;
-                }
+                mainWindow.P25CallAlertReceived(this as PeerSystem, e, pktTime);
+                return;
             }
 
             if (e.DUID == P25DUID.HDU || e.DUID == P25DUID.TSDU || e.DUID == P25DUID.PDU)

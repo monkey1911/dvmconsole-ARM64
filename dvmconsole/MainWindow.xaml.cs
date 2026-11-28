@@ -128,6 +128,9 @@ namespace dvmconsole
         private static readonly TimeSpan KeyboardPttWatchdogInterval = TimeSpan.FromMilliseconds(250);
 
         private bool isShuttingDown = false;
+        private bool shutdownComplete;
+        private bool isReloadingResources;
+        private Task resourceReloadTask = Task.CompletedTask;
         private bool suppressSelectedResourcePersistence = false;
         private bool globalPttState = false;
 
@@ -162,7 +165,6 @@ namespace dvmconsole
         private bool noSaveSettingsOnClose = false;
         private SettingsManager settingsManager = new SettingsManager();
         private SelectedChannelsManager selectedChannelsManager;
-        private FlashingBackgroundManager flashingManager;
 
 
         private ChannelBox playbackChannelBox;
@@ -191,6 +193,7 @@ namespace dvmconsole
         private Dictionary<string, SlotStatus> systemStatuses = new Dictionary<string, SlotStatus>();
         private FneSystemManager fneSystemManager = new FneSystemManager();
         private PatchManager patchManager;
+        private PatchStatusService patchStatusService;
         private readonly object patchPttSync = new object();
         private readonly Dictionary<string, PatchPttTargetSession> activePatchPttTargets = new Dictionary<string, PatchPttTargetSession>(StringComparer.OrdinalIgnoreCase);
         private Dictionary<string, bool> patchGroupModes = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
@@ -200,6 +203,7 @@ namespace dvmconsole
         private readonly Dictionary<string, ToneTransmitGroupSession> activeToneTransmitGroups = new Dictionary<string, ToneTransmitGroupSession>(StringComparer.OrdinalIgnoreCase);
         private readonly object toneTransmitSync = new object();
         private readonly Dictionary<string, CancellationTokenSource> activeToneTransmitCancels = new Dictionary<string, CancellationTokenSource>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<CancellationTokenSource, TaskCompletionSource> toneTransmitCompletions = new();
         private System.Windows.Threading.DispatcherTimer alertToneScheduleTimer;
         private bool alertToneScheduleCheckInProgress;
 
@@ -333,9 +337,10 @@ namespace dvmconsole
                 EndPatchForwardOnUiThread,
                 SendPatchForwardAudioOnUiThread,
                 GetPatchFallbackSourceIdOnUiThread);
+            patchStatusService = new PatchStatusService(() => Codeplug);
+            patchStatusService.RegistryUpdated += PatchStatusService_RegistryUpdated;
 
             selectedChannelsManager = new SelectedChannelsManager();
-            flashingManager = new FlashingBackgroundManager(null, channelsCanvas, null, this);
             AttachLayoutSelectionCanvasEvents(channelsCanvas);
 
             channelHoldTimer = new System.Timers.Timer(10000);
@@ -917,16 +922,6 @@ namespace dvmconsole
             }
         }
         
-        /// <summary>
-        /// Updates all tab audio indicators
-        /// </summary>
-        private void UpdateAllTabAudioIndicators()
-        {
-            foreach (TabItem tab in resourceTabs.Items)
-            {
-                UpdateTabAudioIndicator(tab);
-            }
-        }
         
         /// <summary>
         /// Updates the tab audio indicator for a specific channel
@@ -1038,7 +1033,8 @@ namespace dvmconsole
             btnSelectAll.IsEnabled = true;
             btnKeyStatus.IsEnabled = true;
             btnCallHistory.IsEnabled = true;
-            bool hasPatchGroups = Codeplug?.Groups?.Any(pg => !string.IsNullOrWhiteSpace(pg?.Name)) == true;
+            bool hasPatchGroups = Codeplug?.Groups?.Any(pg => !string.IsNullOrWhiteSpace(pg?.Name) &&
+                (pg.IsPatchGroup() || pg.IsMultiselectGroup())) == true;
             btnPatchGroups.IsEnabled = hasPatchGroups;
             menuPatchGroups.IsEnabled = hasPatchGroups;
             menuTabManager.IsEnabled = Codeplug?.Zones?.Any(zone => !string.IsNullOrWhiteSpace(zone?.Name)) == true;
@@ -1086,28 +1082,145 @@ namespace dvmconsole
         /// Helper to load the codeplug.
         /// </summary>
         /// <param name="filePath"></param>
-        private void LoadCodeplug(string filePath)
+        private Task LoadCodeplug(string filePath)
         {
-            ReleaseAllOperatorPttInputs();
-            StopOperatorPttTimers();
-            StopDmrChannels();
-            StopNxdnChannels();
-            StopAnalogChannels();
+            return ReloadResourcesAsync((_, _) => LoadCodeplugCore(filePath));
+        }
+
+        /// <summary>Quiesces old resources before replacing their configuration or widgets.</summary>
+        private Task ReloadResourcesAsync(Action<List<string>, List<string>> rebuild)
+        {
+            if (isShuttingDown || isReloadingResources)
+                return resourceReloadTask;
+
+            isReloadingResources = true;
+            resourceReloadTask = ReloadResourcesCoreAsync(rebuild);
+            return resourceReloadTask;
+        }
+
+        private async Task ReloadResourcesCoreAsync(Action<List<string>, List<string>> rebuild)
+        {
+            // Publish the tracked reload before selection callbacks can reenter it.
+            await Task.Yield();
+            List<string> channels = CaptureActiveSelectedChannelKeys();
+            List<string> streams = CaptureActiveWebStreamNames();
+            IsEnabled = false;
+            try
+            {
+                await StopResourceActivityAsync();
+                await ResetFneConnectionsAsync();
+                ClearResourceWidgets();
+                if (!isShuttingDown)
+                {
+                    tarManager.ResumeRecording();
+                    rebuild(channels, streams);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.StackTrace(ex, false);
+                ClearRuntimeSelectedResourcesForWidgetRebuild();
+                try { await ResetFneConnectionsAsync(); }
+                catch (Exception stopError) { Log.StackTrace(stopError, false); }
+                ClearResourceWidgets();
+                Codeplug = null;
+                DisableControls();
+                if (!isShuttingDown)
+                    MessageBox.Show($"Unable to reload resources: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                isReloadingResources = false;
+                IsEnabled = !isShuttingDown;
+                Cursor = Cursors.Arrow;
+            }
+        }
+
+        private void ClearResourceWidgets()
+        {
+            DisposeResourceWidgets();
+            ClearLayoutSelection();
+            foreach (Canvas canvas in tabCanvases.Values)
+                canvas.Children.Clear();
+            channelsCanvas.Children.Clear();
+            elementToTabMap.Clear();
+            systemStatuses.Clear();
+        }
+
+        /// <summary>Releases codec and timer ownership after resource activity has stopped.</summary>
+        private void DisposeResourceWidgets()
+        {
+            foreach (WebStreamChip stream in GetAllWebStreamChips().ToList())
+                TryResourceCleanup(stream.Dispose);
+            foreach (ChannelBox channel in GetAllCanvases().SelectMany(canvas => canvas.Children.OfType<ChannelBox>()).Distinct())
+            {
+                TryResourceCleanup(() => channel.Encoder?.Dispose());
+                TryResourceCleanup(() => channel.Decoder?.Dispose());
+                TryResourceCleanup(() => channel.ExtFullRateVocoder?.Dispose());
+                TryResourceCleanup(() => channel.ExtHalfRateVocoder?.Dispose());
+                channel.Encoder = null;
+                channel.Decoder = null;
+                channel.ExtFullRateVocoder = null;
+                channel.ExtHalfRateVocoder = null;
+            }
+        }
+
+        /// <summary>Joins tone and voice workers while their cards and peers still exist.</summary>
+        private async Task StopResourceActivityAsync()
+        {
+            TryResourceCleanup(() => callHistoryWindow?.ClearPageAlerts());
+            TryResourceCleanup(ReleaseAllOperatorPttInputs);
+            TryResourceCleanup(StopOperatorPttTimers);
+            TryResourceCleanup(StopAllTonePlayback);
+            Task[] tones;
+            lock (toneTransmitSync)
+            {
+                foreach (CancellationTokenSource cancel in activeToneTransmitCancels.Values)
+                    TryResourceCleanup(cancel.Cancel);
+                tones = toneTransmitCompletions.Values.Select(completion => completion.Task).ToArray();
+            }
+            TryResourceCleanup(StopAllPatchPttTargets);
+            Task[] webStreams = GetAllWebStreamChips().Select(stream => stream.StopAsync()).ToArray();
+            List<ChannelBox> channels = GetAllCanvases().SelectMany(canvas => canvas.Children.OfType<ChannelBox>()).ToList();
+            TryResourceCleanup(ClearRuntimeSelectedResourcesForWidgetRebuild);
+            await Task.WhenAll(tones.Concat(webStreams));
+            foreach (ChannelBox channel in channels)
+            {
+                Codeplug.Channel config = channel.ConfiguredChannel;
+                Codeplug.System system = Codeplug?.GetSystemForChannel(config);
+                TryResourceCleanup(() => EndReceiveCall(channel, system, config, FindActiveReceiveStatus(channel, config), DateTime.Now, discardAudio: true));
+                if (system != null && config != null)
+                    TryResourceCleanup(() => EndTarTxRecording(channel, system, config));
+                TryResourceCleanup(() => EndAnalogTransmission(channel, discardPending: true));
+                TryResourceCleanup(() => EndDmrTransmission(channel, discardPending: true));
+                TryResourceCleanup(() => EndNxdnTransmission(channel, discardPending: true));
+                channel.PttState = false;
+                channel.PageState = false;
+                channel.HoldState = false;
+                channel.PatchForwardingTxState = false;
+                TryResourceCleanup(() => ResetChannel(channel));
+            }
+            try
+            {
+                await Task.WhenAll(channels.SelectMany(channel => new[]
+                    { channel.AnalogEndTask, channel.DmrEndTask, channel.NxdnEndTask }).Where(task => task != null));
+            }
+            finally { TryResourceCleanup(tarManager.StopAllSessions); }
+        }
+
+        /// <summary>One failed cleanup step must not strand unrelated resources or workers.</summary>
+        private static void TryResourceCleanup(Action cleanup)
+        {
+            try { cleanup(); }
+            catch (Exception ex) { Log.StackTrace(ex, false); }
+        }
+
+        private void LoadCodeplugCore(string filePath)
+        {
             ClearNxdnKeys();
             ClearLocalKeys();
             DisableControls();
             StopAllPatchPttTargets();
-
-            // Clear all canvases
-            foreach (var canvas in tabCanvases.Values)
-            {
-                canvas.Children.Clear();
-            }
-            channelsCanvas.Children.Clear();
-            elementToTabMap.Clear();
-            systemStatuses.Clear();
-
-            ResetFneConnections();
 
             try
             {
@@ -1149,6 +1262,9 @@ namespace dvmconsole
                     {
                         if (Codeplug.Systems.Find((x) => x.Name == channel.System) == null)
                             errors.Add($"{channel.Name} refers to an {INVALID_SYSTEM} {channel.System}.");
+
+                        if (!channel.ValidateP25EncryptionConfig(out string encryptionError))
+                            errors.Add($"{channel.Name}: {encryptionError} TX is blocked until corrected.");
 
                         // because we possibly truncated system names above lets see if we
                         // have to replaced the related system name
@@ -1196,6 +1312,7 @@ namespace dvmconsole
                 Dictionary<string, List<SettingsManager.PatchTalkgroupMember>> memberships = patchGroupsWindow.GetCurrentMemberships();
                 currentPatchMemberships = ClonePatchMemberships(memberships);
                 patchManager.ApplyMemberships(FilterPatchMemberships(memberships, patchGroupEnabledStates), patchGroupModes);
+                PublishActiveGroups(publishImmediately: true, reason: "codeplug loaded");
 
                 // compile list of errors and throw up a messagebox of doom
                 if (errors.Count > 0)
@@ -1212,7 +1329,7 @@ namespace dvmconsole
                 LoadConfiguredEkcKeys();
 
                 // generate widgets and enable controls
-                GenerateChannelWidgets();
+                GenerateChannelWidgetsCore(new List<string>(), new List<string>());
                 UpdatePatchMemberIndicators(FilterPatchMemberships(memberships), patchGroupEnabledStates);
                 UpdateMultiSelectIndicators(FilterMultiSelectMemberships(memberships));
                 UpdateTarIndicators();
@@ -1221,8 +1338,10 @@ namespace dvmconsole
                 EnableControls();
                 MainWindow_SizeChanged(this, null);
             }
-            catch (Exception ex)
+            catch
             {
+                ClearRuntimeSelectedResourcesForWidgetRebuild();
+                ClearResourceWidgets();
                 Codeplug = null;
                 ClearLocalKeys();
                 ClearNxdnKeys();
@@ -1231,48 +1350,27 @@ namespace dvmconsole
                 patchGroupEnabledStates = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
                 currentPatchMemberships = new Dictionary<string, List<SettingsManager.PatchTalkgroupMember>>();
                 patchManager.ApplyMemberships(new Dictionary<string, List<SettingsManager.PatchTalkgroupMember>>(), patchGroupModes);
+                PublishActiveGroups(publishImmediately: true, reason: "codeplug unloaded");
                 UpdatePatchMemberIndicators(new Dictionary<string, List<SettingsManager.PatchTalkgroupMember>>(), new Dictionary<string, bool>());
                 UpdateMultiSelectIndicators(new Dictionary<string, List<SettingsManager.PatchTalkgroupMember>>());
                 UpdateTarIndicators();
                 if (patchGroupsWindow.Visibility == Visibility.Visible)
                     patchGroupsWindow.Hide();
-                MessageBox.Show($"Error loading codeplug: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                Log.StackTrace(ex, false);
                 DisableControls();
+                throw;
             }
         }
 
         /// <summary>
         /// Helper to initialize and generate channel widgets on the canvas.
         /// </summary>
-        private void GenerateChannelWidgets()
+        private Task GenerateChannelWidgets()
         {
-            ReleaseAllOperatorPttInputs();
-            StopOperatorPttTimers();
-            StopDmrChannels();
-            StopNxdnChannels();
-            StopAnalogChannels();
-            List<string> activeChannelKeys = CaptureActiveSelectedChannelKeys();
-            List<string> activeWebStreamNames = CaptureActiveWebStreamNames();
+            return ReloadResourcesAsync(GenerateChannelWidgetsCore);
+        }
 
-            StopAllWebStreams();
-            StopAllTonePlayback();
-            StopAllPatchPttTargets();
-            ClearRuntimeSelectedResourcesForWidgetRebuild();
-
-            // Clear all canvases
-            foreach (var canvas in tabCanvases.Values)
-            {
-                canvas.Children.Clear();
-            }
-            channelsCanvas.Children.Clear();
-            elementToTabMap.Clear();
-            systemStatuses.Clear();
-            
-            // Note: tabHeaders is not cleared here as tabs are recreated in CreateTabsFromCodeplug
-
-            ResetFneConnections();
-
+        private void GenerateChannelWidgetsCore(List<string> activeChannelKeys, List<string> activeWebStreamNames)
+        {
             Cursor = Cursors.Wait;
 
             // Create tabs from codeplug configuration (if codeplug exists)
@@ -1479,17 +1577,6 @@ namespace dvmconsole
                             elementToTabMap[channelBox] = targetTab;
 
                         // Update offset for next channel in this tab
-                        double canvasWidth = targetCanvas.ActualWidth;
-
-                        // On first load ActualWidth may be 0 because layout hasn't completed yet
-                        if (canvasWidth < 200)
-                        {
-                            canvasWidth = channelsCanvas.ActualWidth;
-
-                            if (canvasWidth < 200)
-                                canvasWidth = ActualWidth;
-                        }
-
                         double layoutWidth = 0;
 
                         if (targetTab != null && tabScrollViewers.TryGetValue(targetTab, out ScrollViewer sv))
@@ -2093,6 +2180,19 @@ namespace dvmconsole
         private void ResetChannel(ChannelBox e)
         {
             StopOperatorPtt(e);
+            e.PatchForwardStreamId = 0;
+            lock (e.P25Sync)
+            {
+                if (e.TxStreamId != 0)
+                    e.P25EndedStreamId = e.TxStreamId;
+                e.P25FailedStreamId = 0;
+                e.P25CryptoStreamId = 0;
+                Array.Clear(e.P25TxMi);
+                e.p25SeqNo = 0;
+                e.p25N = 0;
+                e.pktSeq = 0;
+                e.ToneDetector.Reset();
+            }
             lock (e.AnalogSync)
             {
                 EndAnalogTransmission(e);
@@ -2110,11 +2210,6 @@ namespace dvmconsole
                 e.TxStreamId = 0;
                 e.NxdnFailedStreamId = 0;
             }
-            // reset values
-            e.p25SeqNo = 0;
-            e.p25N = 0;
-
-            e.pktSeq = 0;
         }
 
         private static GeneratedTonePayload BuildLegacyAlertTonePayload(int alertNumber)
@@ -2477,6 +2572,8 @@ namespace dvmconsole
 
         private CancellationTokenSource TryStartToneTransmitSession(ChannelBox channel)
         {
+            if (isReloadingResources || isShuttingDown)
+                return null;
             string key = GetToneTransmitKey(channel);
             if (string.IsNullOrWhiteSpace(key))
                 return null;
@@ -2488,6 +2585,7 @@ namespace dvmconsole
 
                 CancellationTokenSource cancelSource = new CancellationTokenSource();
                 activeToneTransmitCancels[key] = cancelSource;
+                toneTransmitCompletions[cancelSource] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 return cancelSource;
             }
         }
@@ -2503,6 +2601,8 @@ namespace dvmconsole
                 {
                     activeToneTransmitCancels.Remove(key);
                 }
+                if (cancelSource != null && toneTransmitCompletions.Remove(cancelSource, out TaskCompletionSource completion))
+                    completion.TrySetResult();
             }
 
             cancelSource?.Dispose();
@@ -2553,9 +2653,8 @@ namespace dvmconsole
             }
 
             uint srcId = uint.Parse(cpgChannel.GetSourceRid(system));
-            uint dstId = uint.Parse(cpgChannel.Tgid);
             if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
-                fne.SendP25TDU(srcId, dstId, false);
+                EndP25Transmission(channel, fne, cpgChannel, system, srcId, channel.TxStreamId, discardPending: true);
             else if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.DMR)
                 EndDmrTransmission(channel);
 
@@ -2567,6 +2666,8 @@ namespace dvmconsole
         /// </summary>
         private void ClearReceiveState(ChannelBox channel, SlotStatus slotStatus = null)
         {
+            channel.RxHistory?.End(settingsManager.DarkMode);
+            channel.RxCall.End();
             channel.ReceiveCrypto.Reset();
             channel.DmrRx?.Dispose();
             channel.DmrRx = null;
@@ -2577,6 +2678,7 @@ namespace dvmconsole
             channel.PeerId = 0;
             channel.RxStreamId = 0;
             channel.RxHistory = null;
+            channel.AnalogRxInverter = null;
             channel.VolumeMeterLevel = 0;
 
             if (slotStatus != null)
@@ -2589,6 +2691,23 @@ namespace dvmconsole
                 slotStatus.DMR_RxPILC = null;
                 slotStatus.RxTime = DateTime.Now;
             }
+        }
+
+        /// <summary>Closes the old call before its source, decoder or stream is replaced.</summary>
+        private void EndReceiveCall(ChannelBox channel, Codeplug.System system, Codeplug.Channel config,
+            SlotStatus status, DateTime endTime, bool discardAudio = false)
+        {
+            if (channel.RxStreamId != 0 && system != null && config != null)
+            {
+                EndTarRxRecordingFromChannelState(system, config, channel, status, endTime);
+                patchManager.HandleCallEnd(system.Name, config.Tgid, channel.RxStreamId);
+            }
+            ClearReceiveState(channel, status);
+            if (discardAudio)
+                audioManager.StopTalkgroupStream(channel.AudioOutputKey);
+            else
+                audioManager.ReleaseTalkgroupStream(channel.AudioOutputKey);
+            UpdateTabAudioIndicatorForChannel(channel);
         }
 
         /// <summary>
@@ -2609,8 +2728,6 @@ namespace dvmconsole
             EndTarRxRecordingFromChannelState(system, cpgChannel, channel, slotStatus, DateTime.Now);
             ClearReceiveState(channel, slotStatus);
             audioManager.StopTalkgroupStream(channel.AudioOutputKey);
-            callHistoryWindow.ClearChannelActivity(channel.ChannelName);
-            channel.ClearCallHistoryActivity();
             UpdateTabAudioIndicatorForChannel(channel);
         }
 
@@ -2691,7 +2808,7 @@ namespace dvmconsole
 
         private async void AlertToneScheduleTimer_Tick(object sender, EventArgs e)
         {
-            if (alertToneScheduleCheckInProgress || isShuttingDown)
+            if (alertToneScheduleCheckInProgress || isShuttingDown || isReloadingResources)
                 return;
 
             alertToneScheduleCheckInProgress = true;
@@ -2714,31 +2831,37 @@ namespace dvmconsole
             if (schedules.Count == 0)
                 return;
 
-            Dictionary<string, SettingsManager.AlertToneConfig> alertTones = settingsManager.GetAlertToneConfigs()
-                .Where(tone => !string.IsNullOrWhiteSpace(tone.Id))
-                .ToDictionary(tone => tone.Id, StringComparer.OrdinalIgnoreCase);
-
             DateTime nowLocal = DateTime.Now;
-            bool schedulesChanged = false;
-
-            foreach (SettingsManager.AlertToneScheduleConfig schedule in schedules
+            foreach (string scheduleId in schedules
                 .Where(schedule => schedule.Enabled && schedule.NextRunLocal <= nowLocal)
-                .OrderBy(schedule => schedule.NextRunLocal))
+                .OrderBy(schedule => schedule.NextRunLocal).Select(schedule => schedule.Id).ToList())
             {
+                if (isShuttingDown || isReloadingResources)
+                    break;
+
+                // A send yields to the editor. Re-read each entry rather than saving an old list.
+                schedules = settingsManager.GetAlertToneScheduleConfigs();
+                SettingsManager.AlertToneScheduleConfig schedule = schedules.FirstOrDefault(item => item.Id == scheduleId);
+                if (schedule == null || !schedule.Enabled || schedule.NextRunLocal > nowLocal)
+                    continue;
+
+                Dictionary<string, SettingsManager.AlertToneConfig> alertTones = settingsManager.GetAlertToneConfigs()
+                    .Where(tone => !string.IsNullOrWhiteSpace(tone.Id))
+                    .ToDictionary(tone => tone.Id, StringComparer.OrdinalIgnoreCase);
                 if (!alertTones.TryGetValue(schedule.AlertToneId, out SettingsManager.AlertToneConfig alertTone) ||
                     string.IsNullOrWhiteSpace(alertTone.FilePath) ||
                     !File.Exists(alertTone.FilePath))
                 {
                     schedule.Enabled = false;
-                    schedulesChanged = true;
+                    settingsManager.SaveAlertToneScheduleConfigs(schedules);
                     Log.WriteWarning($"Timed announcement '{schedule.DisplayName}' disabled because its alert tone file is missing.");
                     continue;
                 }
 
                 if (IsHiddenResourceTarget(schedule.TargetResourceKey))
                 {
-                    schedulesChanged = true;
                     AdvanceAlertToneSchedule(schedule, nowLocal);
+                    settingsManager.SaveAlertToneScheduleConfigs(schedules);
                     Log.WriteWarning($"Timed announcement '{schedule.DisplayName}' skipped because its target resource is in a hidden zone.");
                     continue;
                 }
@@ -2747,28 +2870,36 @@ namespace dvmconsole
                 if (targetChannel == null)
                 {
                     schedule.Enabled = false;
-                    schedulesChanged = true;
+                    settingsManager.SaveAlertToneScheduleConfigs(schedules);
                     Log.WriteWarning($"Timed announcement '{schedule.DisplayName}' disabled because its target resource was not found.");
                     continue;
                 }
 
-                schedulesChanged = true;
-                bool sent = await SendAlertToneAsync(alertTone.FilePath, forHold: false, targetChannel);
+                // Consume this occurrence before awaiting audio so editor saves cannot rearm it.
                 schedule.LastRunUtc = DateTime.UtcNow;
+                AdvanceAlertToneSchedule(schedule, nowLocal);
+                settingsManager.SaveAlertToneScheduleConfigs(schedules);
+                bool sent = await SendAlertToneAsync(alertTone.FilePath, forHold: false, targetChannel);
                 if (sent)
                 {
-                    AdvanceAlertToneSchedule(schedule, nowLocal);
                     Log.WriteLine($"Timed announcement '{schedule.DisplayName}' sent to {targetChannel.ChannelName}.");
                 }
                 else
                 {
-                    schedule.Enabled = false;
-                    Log.WriteWarning($"Timed announcement '{schedule.DisplayName}' disabled because the alert tone send failed.");
+                    // Preserve edits/deletions made while sending; only disable the claimed occurrence.
+                    schedules = settingsManager.GetAlertToneScheduleConfigs();
+                    SettingsManager.AlertToneScheduleConfig current = schedules.FirstOrDefault(item => item.Id == scheduleId);
+                    if (current != null && current.LastRunUtc == schedule.LastRunUtc &&
+                        current.NextRunLocal == schedule.NextRunLocal && current.Enabled == schedule.Enabled &&
+                        current.Mode == schedule.Mode && current.RepeatMinutes == schedule.RepeatMinutes &&
+                        current.AlertToneId == schedule.AlertToneId && current.TargetResourceKey == schedule.TargetResourceKey)
+                    {
+                        current.Enabled = false;
+                        settingsManager.SaveAlertToneScheduleConfigs(schedules);
+                    }
+                    Log.WriteWarning($"Timed announcement '{schedule.DisplayName}' was not sent: no eligible resource completed the transmission. Check the target and schedule before retrying.");
                 }
             }
-
-            if (schedulesChanged)
-                settingsManager.SaveAlertToneScheduleConfigs(schedules);
         }
 
         private bool IsHiddenResourceTarget(string targetResourceKey)
@@ -2881,7 +3012,7 @@ namespace dvmconsole
             try
             {
                 byte[] pcmData = LoadCustomAlertTonePcm(filePath);
-                await SendGeneratedTonePcmAsync(
+                return await SendGeneratedTonePcmAsync(
                     pcmData,
                     GetAlertToneRequestedChannels(forHold, targetChannel),
                     "ALRT TONE",
@@ -2889,7 +3020,6 @@ namespace dvmconsole
                     sendStartSignal: !forHold,
                     "Alert Tone",
                     includeArmedGroups: !forHold && targetChannel == null);
-                return true;
             }
             catch (Exception ex)
             {
@@ -3010,11 +3140,11 @@ namespace dvmconsole
 
         private static bool IsGroupTransmitAllowed(ChannelBox channel)
         {
-            return channel != null && channel.IsSelected && !channel.IsLocalPlayback &&
+            return channel != null && channel.IsSelected && channel.IsEnabledForTransmit && !channel.IsLocalPlayback &&
                 !channel.IsRxOnly && channel.ConfiguredChannel?.RxOnly != true;
         }
 
-        private async Task SendToneStackAsync(
+        private async Task<bool> SendToneStackAsync(
             IEnumerable<SettingsManager.TonePresetStep> steps,
             IEnumerable<ChannelBox> requestedChannels,
             string logLabel,
@@ -3025,11 +3155,11 @@ namespace dvmconsole
             if (toneSteps.Count == 0)
             {
                 MessageBox.Show("Tone preset has no valid steps.", "Tone Presets", MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
+                return false;
             }
 
             byte[] pcmData = BuildToneStackPcm(toneSteps);
-            await SendGeneratedTonePcmAsync(
+            return await SendGeneratedTonePcmAsync(
                 pcmData,
                 requestedChannels,
                 logLabel,
@@ -3039,7 +3169,7 @@ namespace dvmconsole
                 includeArmedGroups: clearPageStateAfterSend);
         }
 
-        private async Task SendGeneratedTonePcmAsync(
+        private async Task<bool> SendGeneratedTonePcmAsync(
             byte[] pcmData,
             IEnumerable<ChannelBox> requestedChannels,
             string logLabel,
@@ -3048,7 +3178,7 @@ namespace dvmconsole
             string messageTitle,
             bool includeArmedGroups = false)
         {
-            await SendGeneratedTonePayloadAsync(
+            return await SendGeneratedTonePayloadAsync(
                 new GeneratedTonePayload { PcmData = pcmData },
                 requestedChannels,
                 logLabel,
@@ -3058,7 +3188,7 @@ namespace dvmconsole
                 includeArmedGroups: includeArmedGroups);
         }
 
-        private async Task SendGeneratedTonePayloadAsync(
+        private async Task<bool> SendGeneratedTonePayloadAsync(
             GeneratedTonePayload payload,
             IEnumerable<ChannelBox> requestedChannels,
             string logLabel,
@@ -3069,7 +3199,7 @@ namespace dvmconsole
             bool includeArmedGroups = false)
         {
             if (payload?.PcmData == null || payload.PcmData.Length == 0)
-                return;
+                return false;
 
             List<ChannelBox> requested = (requestedChannels ?? Enumerable.Empty<ChannelBox>())
                 .Where(channel => channel != null)
@@ -3080,7 +3210,7 @@ namespace dvmconsole
             if (requested.Count == 0)
             {
                 MessageBox.Show("Select a resource before sending tones.", messageTitle, MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
+                return false;
             }
 
             List<ChannelBox> channelsToProcess = ResolveAlertToneTransmitTargets(requested);
@@ -3116,6 +3246,12 @@ namespace dvmconsole
                 if (!ValidateTalkgroupAvailability(fne, cpgChannel, channel, rollback))
                     continue;
 
+                if (!ValidateP25Transmit(cpgChannel, channel))
+                {
+                    rollback(channel);
+                    continue;
+                }
+
                 if (channel.TxStreamId != 0)
                 {
                     Log.WriteWarning($"{channel.ChannelName} CHANNEL already has active stream {channel.TxStreamId}; skipping tone stack.");
@@ -3137,10 +3273,14 @@ namespace dvmconsole
             try
             {
                 if (targets.Count == 0)
-                    return;
+                {
+                    Log.WriteWarning($"{logLabel} skipped: no eligible transmit resources.");
+                    return false;
+                }
 
                 ApplyRxPlaybackMuteForTransmitStart();
-                await Task.WhenAll(targets.Select(target => TransmitTonePayloadToTargetAsync(payload, target, logLabel, clearPageStateAfterSend, sendStartSignal, groups)));
+                bool[] results = await Task.WhenAll(targets.Select(target => TransmitTonePayloadToTargetAsync(payload, target, logLabel, clearPageStateAfterSend, sendStartSignal, groups)));
+                return results.Any(sent => sent);
             }
             finally
             {
@@ -3266,7 +3406,7 @@ namespace dvmconsole
             return new byte[GetAlertToneFrameAlignedByteCount(durationMs)];
         }
 
-        private async Task SendDtmfStackAsync(
+        private async Task<bool> SendDtmfStackAsync(
             IEnumerable<SettingsManager.DtmfPresetStep> steps,
             IEnumerable<ChannelBox> requestedChannels,
             string logLabel,
@@ -3277,11 +3417,11 @@ namespace dvmconsole
             if (dtmfSteps.Count == 0)
             {
                 MessageBox.Show("DTMF preset has no valid steps.", "DTMF Presets", MessageBoxButton.OK, MessageBoxImage.Information);
-                return;
+                return false;
             }
 
             byte[] pcmData = BuildDtmfStackPcm(dtmfSteps);
-            await SendGeneratedTonePcmAsync(
+            return await SendGeneratedTonePcmAsync(
                 pcmData,
                 requestedChannels,
                 logLabel,
@@ -3410,7 +3550,7 @@ namespace dvmconsole
             }
         }
 
-        private async Task TransmitTonePayloadToTargetAsync(
+        private async Task<bool> TransmitTonePayloadToTargetAsync(
             GeneratedTonePayload payload,
             ToneTransmitTarget target,
             string logLabel,
@@ -3427,37 +3567,44 @@ namespace dvmconsole
             bool[] suppressP25ToneDetectionByFrame = payload?.SuppressP25ToneDetectionByFrame;
 
             if (!IsGroupTransmitAllowed(channel) || cpgChannel == null || system == null || fne == null || pcmData == null || pcmData.Length == 0)
-                return;
+                return false;
 
             if (!ValidateNxdnTransmit(cpgChannel, channel))
-                return;
+                return false;
+
+            if (!ValidateP25Transmit(cpgChannel, channel))
+                return false;
 
             if (!ValidateFneConnectionAvailable(system.Name, channel, clearPageStateAfterSend ? current => current.PageState = false : null))
-                return;
+                return false;
 
             CancellationTokenSource toneCancelSource = TryStartToneTransmitSession(channel);
             if (toneCancelSource == null)
             {
                 Log.WriteWarning($"{channel.ChannelName} already has an active tone transmit session; skipping duplicate tone start.");
-                return;
+                return false;
             }
 
             CancellationToken cancellationToken = toneCancelSource.Token;
-            uint srcId = uint.Parse(cpgChannel.GetSourceRid(system));
-            uint dstId = uint.Parse(cpgChannel.Tgid);
+            uint srcId = 0;
+            uint dstId = 0;
             bool txStarted = false;
+            uint toneStreamId = 0;
 
             foreach (ToneTransmitGroupSession group in groups.Where(group => group.Targets.Contains(channel)))
                 group.Cancels.Add(toneCancelSource);
 
             try
             {
+                srcId = uint.Parse(cpgChannel.GetSourceRid(system));
+                dstId = uint.Parse(cpgChannel.Tgid);
                 if (sendStartSignal && cpgChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
                     fne.SendP25TDU(srcId, dstId, true);
 
                 audioManager.PlayOneShot(channel.AudioOutputKey, pcmData, cancellationToken);
 
                 channel.TxStreamId = fne.NewStreamId();
+                toneStreamId = channel.TxStreamId;
                 txStarted = true;
                 Log.WriteLine($"({system.Name}) {channel.ChannelMode.ToUpperInvariant()} Traffic *{logLabel,-14}* TGID {channel.DstId} [STREAM ID {channel.TxStreamId}]");
                 channel.VolumeMeterLevel = 0;
@@ -3500,40 +3647,54 @@ namespace dvmconsole
                             await Task.Delay(waitTime, cancellationToken);
                     }
                 }, cancellationToken);
+                return totalChunks > 0;
             }
             catch (OperationCanceledException)
             {
                 Log.WriteLine($"({system.Name}) {channel.ChannelMode.ToUpperInvariant()} Traffic *{logLabel,-14}* TGID {channel.DstId} cancelled by operator.");
+                return false;
             }
             finally
             {
-                if (cancellationToken.IsCancellationRequested)
+                try
                 {
-                    audioManager.StopOneShot(channel.AudioOutputKey);
-                    EndAnalogTransmission(channel, discardPending: true);
-                    EndNxdnTransmission(channel, discardPending: true);
+                    TryResourceCleanup(() => audioManager.StopOneShot(channel.AudioOutputKey));
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        EndAnalogTransmission(channel, discardPending: true);
+                        EndNxdnTransmission(channel, discardPending: true);
+                    }
+
+                    if (txStarted)
+                    {
+                        if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
+                            EndP25Transmission(channel, fne, cpgChannel, system, srcId, toneStreamId,
+                                discardPending: cancellationToken.IsCancellationRequested);
+                        else if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.DMR)
+                            EndDmrTransmission(channel, discardPending: cancellationToken.IsCancellationRequested);
+                    }
                 }
-
-                if (txStarted)
+                catch (Exception ex)
                 {
-                    if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
-                        fne.SendP25TDU(srcId, dstId, false);
-                    else if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.DMR)
-                        EndDmrTransmission(channel);
-
-                    ResetChannel(channel);
+                    Log.WriteWarning($"Tone release failed for {channel.ChannelName}: {ex.Message}");
                 }
-
-                Dispatcher.Invoke(() =>
+                finally
                 {
-                    channel.VolumeMeterLevel = 0;
-                    if (clearPageStateAfterSend || cancellationToken.IsCancellationRequested)
-                        channel.PageState = false;
-                });
-
-                foreach (ToneTransmitGroupSession group in groups)
-                    group.Cancels.Remove(toneCancelSource);
-                CompleteToneTransmitSession(channel, toneCancelSource);
+                    try
+                    {
+                        if (txStarted && channel.TxStreamId == toneStreamId)
+                            TryResourceCleanup(() => ResetChannel(channel));
+                        channel.VolumeMeterLevel = 0;
+                        if (clearPageStateAfterSend || cancellationToken.IsCancellationRequested)
+                            channel.PageState = false;
+                    }
+                    finally
+                    {
+                        foreach (ToneTransmitGroupSession group in groups)
+                            group.Cancels.Remove(toneCancelSource);
+                        CompleteToneTransmitSession(channel, toneCancelSource);
+                    }
+                }
             }
         }
 
@@ -3886,7 +4047,7 @@ namespace dvmconsole
 
         private async Task RunChannelHoldCycleAsync()
         {
-            if (isShuttingDown || channelHoldCycleRunning)
+            if (isShuttingDown || isReloadingResources || channelHoldCycleRunning)
                 return;
 
             // Snapshot UI-owned selections once, then send all held resources in the same cycle.
@@ -3908,58 +4069,67 @@ namespace dvmconsole
         /// 
         /// </summary>
         /// <param name="e"></param>
-        protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+        protected override async void OnClosing(System.ComponentModel.CancelEventArgs e)
         {
+            if (shutdownComplete)
+            {
+                base.OnClosing(e);
+                return;
+            }
+            e.Cancel = true;
+            base.OnClosing(e);
+            if (isShuttingDown)
+                return;
+
             AddConsoleEventHistoryEntry("Console stopped");
 
             if (!noSaveSettingsOnClose)
                 PersistSelectedResourceState(saveSettings: false);
 
             isShuttingDown = true;
-            ReleaseAllOperatorPttInputs();
-            StopOperatorPttTimers();
+            IsEnabled = false;
             channelHoldTimer.Stop();
             channelHoldTimer.Elapsed -= OnHoldTimerElapsed;
             channelHoldTimer.Dispose();
             ShutdownAlertToneScheduler();
             CancelKeyboardPttWatchdog();
-            StopAllPatchPttTargets();
-            tarManager.StopAllSessions();
-
-            // stop maintainence task
-            if (maintainenceTask != null)
+            maintainenceCancelToken.Cancel();
+            try
             {
-                maintainenceCancelToken.Cancel();
-
+                // Keep the Dispatcher running while workers finish their UI cleanup.
+                if (maintainenceTask != null)
+                    await maintainenceTask;
+                await resourceReloadTask;
+                await StopResourceActivityAsync();
+            }
+            catch (Exception ex) { Log.StackTrace(ex, false); }
+            finally
+            {
                 try
                 {
-                    maintainenceTask.GetAwaiter().GetResult();
+                    TryResourceCleanup(StopAndDisposeAudioInput);
+                    await ResetFneConnectionsAsync();
+                    if (!noSaveSettingsOnClose)
+                    {
+                        if (WindowState == WindowState.Maximized)
+                        {
+                            settingsManager.Maximized = true;
+                            if (settingsManager.SnapCallHistoryToWindow)
+                                menuSnapCallHistory.IsChecked = false;
+                        }
+                        settingsManager.SaveSettings();
+                    }
                 }
-                catch (OperationCanceledException) { /* stub */ }
+                catch (Exception ex) { Log.StackTrace(ex, false); }
                 finally
                 {
+                    TryResourceCleanup(DisposeResourceWidgets);
                     maintainenceCancelToken.Dispose();
+                    shutdownComplete = true;
+                    Close();
+                    Application.Current.Shutdown();
                 }
             }
-
-            StopAndDisposeAudioInput();
-
-            ResetFneConnections();
-
-            if (!noSaveSettingsOnClose)
-            {
-                if (WindowState == WindowState.Maximized)
-                {
-                    settingsManager.Maximized = true;
-                    if (settingsManager.SnapCallHistoryToWindow)
-                        menuSnapCallHistory.IsChecked = false;
-                }
-
-                settingsManager.SaveSettings();
-            }
-
-            base.OnClosing(e);
-            Application.Current.Shutdown();
         }
 
         private void AddConsoleEventHistoryEntry(string message)
@@ -3991,68 +4161,44 @@ namespace dvmconsole
         /// <summary>
         /// Internal maintainence routine.
         /// </summary>
-        private async void Maintainence()
+        private async Task Maintainence()
         {
             CancellationToken ct = maintainenceCancelToken.Token;
-            while (!isShuttingDown)
+            while (!ct.IsCancellationRequested)
             {
-                EnsureAudioInputCaptureHealthy("maintenance watchdog");
-                CheckFneConnectionHealth();
-                patchManager.CleanupStaleSources();
-
-                foreach (ChannelBox channel in selectedChannelsManager.GetSelectedChannels())
-                {
-                    if (channel.IsLocalPlayback)
-                        continue;
-
-                    Codeplug.System system = Codeplug.GetSystemForChannel(channel.ConfiguredChannel);
-                    if (system == null)
-                        continue;
-
-                    Codeplug.Channel cpgChannel = channel.ConfiguredChannel;
-                    if (cpgChannel == null)
-                        continue;
-
-                    PeerSystem fne = fneSystemManager.GetFneSystem(system.Name);
-                    if (fne == null)
-                        continue;
-
-                    // check if the channel is stuck reporting Rx
-                      if (channel.IsReceiving)
-                      {
-                          DateTime now = DateTime.Now;
-                          TimeSpan dt = now - channel.LastPktTime;
-                          if (dt.TotalMilliseconds > 2000) // 2 seconds is more then enough time -- the interpacket time for P25 is ~180ms and DMR is ~60ms
-                          {
-                              SlotStatus slotStatus = FindActiveReceiveStatus(channel, cpgChannel);
-                              if (cpgChannel != null && channel.RxStreamId > 0)
-                                  patchManager.HandleCallEnd(system.Name, cpgChannel.Tgid, channel.RxStreamId);
-
-                              EndTarRxRecordingFromChannelState(system, cpgChannel, channel, slotStatus, now);
-
-                              Log.WriteLine($"({system.Name}) P25D: Traffic *CALL TIMEOUT   * TGID {channel.DstId} ALGID {channel.algId} KID {channel.kId}");
-                              Dispatcher.Invoke(() =>
-                              {
-                                  ClearReceiveState(channel, slotStatus);
-                                  audioManager.ReleaseTalkgroupStream(channel.AudioOutputKey);
-                                  
-                                  // Update tab audio indicator
-                                  UpdateTabAudioIndicatorForChannel(channel);
-                              });
-                          }
-                    }
-                }
-
                 try
                 {
                     await Task.Delay(1000, ct);
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (ct.IsCancellationRequested || isShuttingDown || isReloadingResources)
+                            return;
+                        EnsureAudioInputCaptureHealthy("maintenance watchdog");
+                        CheckFneConnectionHealth();
+                        patchManager.CleanupStaleSources();
+                        foreach (ChannelBox channel in selectedChannelsManager.GetSelectedChannels())
+                        {
+                            if (channel.IsLocalPlayback)
+                                continue;
+                            Codeplug.Channel cpgChannel = channel.ConfiguredChannel;
+                            Codeplug.System system = Codeplug?.GetSystemForChannel(cpgChannel);
+                            if (system == null || cpgChannel == null || fneSystemManager.GetFneSystem(system.Name) == null)
+                                continue;
+                            DateTime now = DateTime.Now;
+                            if (!channel.IsReceiving || (now - channel.LastPktTime).TotalMilliseconds <= 2000)
+                                continue;
+                            SlotStatus slotStatus = FindActiveReceiveStatus(channel, cpgChannel);
+                            Log.WriteLine($"({system.Name}) {channel.ChannelMode.ToUpperInvariant()}: Traffic *CALL TIMEOUT   * TGID {channel.DstId}");
+                            EndReceiveCall(channel, system, cpgChannel, slotStatus, now);
+                        }
+                        patchGroupsWindow.RefreshMemberStatusIcons();
+                    });
                 }
-                catch (TaskCanceledException) { /* stub */ }
-
-                Dispatcher.Invoke(() =>
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+                catch (Exception ex)
                 {
-                    patchGroupsWindow.RefreshMemberStatusIcons();
-                });
+                    Log.StackTrace(ex, false);
+                }
             }
         }
 
@@ -4230,7 +4376,7 @@ namespace dvmconsole
         {
             bool isAnyTgOn = false;
             HashSet<string> transmittedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (isShuttingDown)
+            if (isShuttingDown || isReloadingResources)
                 return;
 
             lock (waveInSync)
@@ -4253,16 +4399,20 @@ namespace dvmconsole
                 channel.PttState && CanSendOperatorPttAudio(channel, channel.TxStreamId) &&
                 !channel.IsLocalPlayback);
 
-            // Avoid letting local speaker playback or generated tones train mic processing while the console is idle.
-            if (micTransmitActive)
+            // Keep a frame's EQ and AGC on the same settings/history snapshot.
+            lock (micProcessingSettingsSync)
             {
-                ApplyMicrophoneProcessing(micBuffer);
-                ApplyInputAgc(micBuffer);
-            }
-            else
-            {
-                ResetMicrophoneProcessingState();
-                ResetInputAgcGain();
+                // Idle speaker playback must not train the microphone filters.
+                if (micTransmitActive)
+                {
+                    ApplyMicrophoneProcessing(micBuffer);
+                    ApplyInputAgc(micBuffer);
+                }
+                else
+                {
+                    ResetMicrophoneProcessingState();
+                    ResetInputAgcGain();
+                }
             }
 
               foreach (ChannelBox channel in selectedChannels)
@@ -4368,7 +4518,7 @@ namespace dvmconsole
               }
   
               if (playbackChannelBox != null && isAnyTgOn && playbackChannelBox.IsSelected)
-                  audioManager.AddLiveMonitorStream(PLAYBACKTG, micBuffer, TimeSpan.FromMilliseconds(250));
+                  audioManager.AddLiveMonitorStream(playbackChannelBox.AudioOutputKey, micBuffer, TimeSpan.FromMilliseconds(250));
           }
 
         /** WPF Window Events */
@@ -4468,7 +4618,7 @@ namespace dvmconsole
         /// </summary>
         /// <param name="sender"></param>
         /// <param name="e"></param>
-        private void MainWindow_Loaded(object sender, RoutedEventArgs e)
+        private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
             const double widthOffset = 16;
             const double heightOffset = 115;
@@ -4484,9 +4634,12 @@ namespace dvmconsole
             menuKeepWindowOnTop.IsChecked = settingsManager.KeepWindowOnTop;
 
             if (!string.IsNullOrEmpty(settingsManager.LastCodeplugPath) && File.Exists(settingsManager.LastCodeplugPath))
-                LoadCodeplug(settingsManager.LastCodeplugPath);
+                await LoadCodeplug(settingsManager.LastCodeplugPath);
             else
-                GenerateChannelWidgets();
+                await GenerateChannelWidgets();
+
+            if (isShuttingDown)
+                return;
 
             AddConsoleEventHistoryEntry("Console started");
 
@@ -4495,7 +4648,7 @@ namespace dvmconsole
             UpdateBackground();
 
 
-            maintainenceTask = Task.Factory.StartNew(Maintainence, maintainenceCancelToken.Token);
+            maintainenceTask = Maintainence();
 
             // set window configuration
             if (settingsManager.Maximized)
@@ -4547,6 +4700,7 @@ namespace dvmconsole
 
         private void MainWindow_Closed(object sender, EventArgs e)
         {
+            patchStatusService?.Dispose();
             StopDmrChannels();
             StopNxdnChannels();
             StopAnalogChannels();
@@ -4562,7 +4716,7 @@ namespace dvmconsole
         /// </summary>
         /// <param name="sender"></param>
         /// <param name="e"></param>
-        private void OpenCodeplug_Click(object sender, RoutedEventArgs e)
+        private async void OpenCodeplug_Click(object sender, RoutedEventArgs e)
         {
             OpenFileDialog openFileDialog = new OpenFileDialog
             {
@@ -4572,11 +4726,14 @@ namespace dvmconsole
 
             if (openFileDialog.ShowDialog() == true)
             {
-                LoadCodeplug(openFileDialog.FileName);
+                await LoadCodeplug(openFileDialog.FileName);
 
-                settingsManager.LastCodeplugPath = openFileDialog.FileName;
-                noSaveSettingsOnClose = false;
-                settingsManager.SaveSettings();
+                if (Codeplug != null && !isShuttingDown)
+                {
+                    settingsManager.LastCodeplugPath = openFileDialog.FileName;
+                    noSaveSettingsOnClose = false;
+                    settingsManager.SaveSettings();
+                }
             }
         }
 
@@ -4587,7 +4744,7 @@ namespace dvmconsole
         /// <param name="e"></param>
         private void Exit_Click(object sender, RoutedEventArgs e)
         {
-            Application.Current.Shutdown();
+            Close();
         }
         private void About_Click(object sender, RoutedEventArgs e)
         {
@@ -4614,35 +4771,61 @@ namespace dvmconsole
             documentationWindow.Show();
         }
         /// <summary>
-        /// 
+        /// Revalidates modal paging input against the current codeplug and connection.
         /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
+        private bool TryResolvePagingTarget(DigitalPageWindow window, out PeerSystem fne, out uint sourceId, out uint destinationId)
+        {
+            fne = null;
+            sourceId = destinationId = 0;
+            if (isShuttingDown || isReloadingResources)
+                return false;
+            if (Codeplug?.Systems?.Contains(window?.RadioSystem) != true)
+            {
+                MessageBox.Show("Select a system from the current codeplug.", "Paging", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
+            if (!DigitalPageWindow.TryValidateRequest(window.RadioSystem, window.DstId, out sourceId, out destinationId, out string error))
+            {
+                MessageBox.Show(error, "Paging", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
+            fne = fneSystemManager.GetFneSystem(window.RadioSystem.Name);
+            return ValidateFneConnectionAvailable(window.RadioSystem.Name) && fne != null;
+        }
+
+        /// <summary>
+        /// Contains a disconnect during a subscriber command without crashing the UI event handler.
+        /// </summary>
+        private void SendPagingCommand(PeerSystem fne, RemoteCallData callData, byte[] tsbk)
+        {
+            try
+            {
+                fne.SendP25TSBK(callData, tsbk);
+            }
+            catch (Exception ex)
+            {
+                Log.WriteWarning($"Subscriber command failed for RID {callData.DstId}: {ex.Message}");
+                MessageBox.Show("The subscriber command could not be sent. Check the system connection.", "Paging", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
         private void PageRID_Click(object sender, RoutedEventArgs e)
         {
-            DigitalPageWindow pageWindow = new DigitalPageWindow(Codeplug.Systems);
+            DigitalPageWindow pageWindow = new DigitalPageWindow(Codeplug?.Systems);
             pageWindow.Owner = this;
             pageWindow.Title = "Page Subscriber";
 
             if (pageWindow.ShowDialog() == true)
             {
-                // throw an error if the user does the dumb...
-                if (pageWindow.DstId == string.Empty)
-                {
-                    MessageBox.Show($"Must supply a destination ID.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                    return;
-                }
-
-                PeerSystem fne = fneSystemManager.GetFneSystem(pageWindow.RadioSystem.Name);
-                if (!ValidateFneConnectionAvailable(pageWindow.RadioSystem.Name) || fne == null)
+                if (!TryResolvePagingTarget(pageWindow, out PeerSystem fne, out uint sourceId, out uint destinationId))
                     return;
 
-                IOSP_CALL_ALRT callAlert = new IOSP_CALL_ALRT(uint.Parse(pageWindow.DstId), uint.Parse(pageWindow.RadioSystem.Rid));
+                IOSP_CALL_ALRT callAlert = new IOSP_CALL_ALRT(destinationId, sourceId);
 
                 RemoteCallData callData = new RemoteCallData
                 {
-                    SrcId = uint.Parse(pageWindow.RadioSystem.Rid),
-                    DstId = uint.Parse(pageWindow.DstId),
+                    SrcId = sourceId,
+                    DstId = destinationId,
                     LCO = P25Defines.TSBK_IOSP_CALL_ALRT
                 };
 
@@ -4650,7 +4833,7 @@ namespace dvmconsole
 
                 callAlert.Encode(ref tsbk);
 
-                fne.SendP25TSBK(callData, tsbk);
+                SendPagingCommand(fne, callData, tsbk);
             }
         }
 
@@ -4661,29 +4844,21 @@ namespace dvmconsole
         /// <param name="e"></param>
         private void RadioCheckRID_Click(object sender, RoutedEventArgs e)
         {
-            DigitalPageWindow pageWindow = new DigitalPageWindow(Codeplug.Systems);
+            DigitalPageWindow pageWindow = new DigitalPageWindow(Codeplug?.Systems);
             pageWindow.Owner = this;
             pageWindow.Title = "Radio Check Subscriber";
 
             if (pageWindow.ShowDialog() == true)
             {
-                // throw an error if the user does the dumb...
-                if (pageWindow.DstId == string.Empty)
-                {
-                    MessageBox.Show($"Must supply a destination ID.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                    return;
-                }
-
-                PeerSystem fne = fneSystemManager.GetFneSystem(pageWindow.RadioSystem.Name);
-                if (!ValidateFneConnectionAvailable(pageWindow.RadioSystem.Name) || fne == null)
+                if (!TryResolvePagingTarget(pageWindow, out PeerSystem fne, out uint sourceId, out uint destinationId))
                     return;
 
-                IOSP_EXT_FNCT extFunc = new IOSP_EXT_FNCT((ushort)ExtendedFunction.CHECK, uint.Parse(pageWindow.RadioSystem.Rid), uint.Parse(pageWindow.DstId));
+                IOSP_EXT_FNCT extFunc = new IOSP_EXT_FNCT((ushort)ExtendedFunction.CHECK, sourceId, destinationId);
 
                 RemoteCallData callData = new RemoteCallData
                 {
-                    SrcId = uint.Parse(pageWindow.RadioSystem.Rid),
-                    DstId = uint.Parse(pageWindow.DstId),
+                    SrcId = sourceId,
+                    DstId = destinationId,
                     LCO = P25Defines.TSBK_IOSP_EXT_FNCT
                 };
 
@@ -4691,7 +4866,7 @@ namespace dvmconsole
 
                 extFunc.Encode(ref tsbk);
 
-                fne.SendP25TSBK(callData, tsbk);
+                SendPagingCommand(fne, callData, tsbk);
             }
         }
 
@@ -4702,29 +4877,21 @@ namespace dvmconsole
         /// <param name="e"></param>
         private void InhibitRID_Click(object sender, RoutedEventArgs e)
         {
-            DigitalPageWindow pageWindow = new DigitalPageWindow(Codeplug.Systems);
+            DigitalPageWindow pageWindow = new DigitalPageWindow(Codeplug?.Systems);
             pageWindow.Owner = this;
             pageWindow.Title = "Inhibit Subscriber";
 
             if (pageWindow.ShowDialog() == true)
             {
-                // throw an error if the user does the dumb...
-                if (pageWindow.DstId == string.Empty)
-                {
-                    MessageBox.Show($"Must supply a destination ID.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                    return;
-                }
-
-                PeerSystem fne = fneSystemManager.GetFneSystem(pageWindow.RadioSystem.Name);
-                if (!ValidateFneConnectionAvailable(pageWindow.RadioSystem.Name) || fne == null)
+                if (!TryResolvePagingTarget(pageWindow, out PeerSystem fne, out uint sourceId, out uint destinationId))
                     return;
 
-                IOSP_EXT_FNCT extFunc = new IOSP_EXT_FNCT((ushort)ExtendedFunction.INHIBIT, P25Defines.WUID_FNE, uint.Parse(pageWindow.DstId));
+                IOSP_EXT_FNCT extFunc = new IOSP_EXT_FNCT((ushort)ExtendedFunction.INHIBIT, P25Defines.WUID_FNE, destinationId);
 
                 RemoteCallData callData = new RemoteCallData
                 {
-                    SrcId = uint.Parse(pageWindow.RadioSystem.Rid),
-                    DstId = uint.Parse(pageWindow.DstId),
+                    SrcId = sourceId,
+                    DstId = destinationId,
                     LCO = P25Defines.TSBK_IOSP_EXT_FNCT
                 };
 
@@ -4732,7 +4899,7 @@ namespace dvmconsole
 
                 extFunc.Encode(ref tsbk);
 
-                fne.SendP25TSBK(callData, tsbk);
+                SendPagingCommand(fne, callData, tsbk);
             }
         }
 
@@ -4743,29 +4910,21 @@ namespace dvmconsole
         /// <param name="e"></param>
         private void UninhibitRID_Click(object sender, RoutedEventArgs e)
         {
-            DigitalPageWindow pageWindow = new DigitalPageWindow(Codeplug.Systems);
+            DigitalPageWindow pageWindow = new DigitalPageWindow(Codeplug?.Systems);
             pageWindow.Owner = this;
             pageWindow.Title = "Uninhibit Subscriber";
 
             if (pageWindow.ShowDialog() == true)
             {
-                // throw an error if the user does the dumb...
-                if (pageWindow.DstId == string.Empty)
-                {
-                    MessageBox.Show($"Must supply a destination ID.", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
-                    return;
-                }
-
-                PeerSystem fne = fneSystemManager.GetFneSystem(pageWindow.RadioSystem.Name);
-                if (!ValidateFneConnectionAvailable(pageWindow.RadioSystem.Name) || fne == null)
+                if (!TryResolvePagingTarget(pageWindow, out PeerSystem fne, out uint sourceId, out uint destinationId))
                     return;
 
-                IOSP_EXT_FNCT extFunc = new IOSP_EXT_FNCT((ushort)ExtendedFunction.UNINHIBIT, P25Defines.WUID_FNE, uint.Parse(pageWindow.DstId));
+                IOSP_EXT_FNCT extFunc = new IOSP_EXT_FNCT((ushort)ExtendedFunction.UNINHIBIT, P25Defines.WUID_FNE, destinationId);
 
                 RemoteCallData callData = new RemoteCallData
                 {
-                    SrcId = uint.Parse(pageWindow.RadioSystem.Rid),
-                    DstId = uint.Parse(pageWindow.DstId),
+                    SrcId = sourceId,
+                    DstId = destinationId,
                     LCO = P25Defines.TSBK_IOSP_EXT_FNCT
                 };
 
@@ -4773,45 +4932,10 @@ namespace dvmconsole
 
                 extFunc.Encode(ref tsbk);
 
-                fne.SendP25TSBK(callData, tsbk);
+                SendPagingCommand(fne, callData, tsbk);
             }
         }
 
-        /// <summary>
-        /// 
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-        private async void ManualPage_Click(object sender, RoutedEventArgs e)
-        {
-            QuickCallPage pageWindow = new QuickCallPage();
-            pageWindow.Owner = this;
-
-            if (pageWindow.ShowDialog() == true)
-            {
-                if (!Double.TryParse(pageWindow.ToneA, out double toneA) ||
-                    !Double.TryParse(pageWindow.ToneB, out double toneB))
-                {
-                    MessageBox.Show("Enter valid A and B tone frequencies.", "QuickCall II", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-
-                List<ChannelBox> pageTargets = selectedChannelsManager.GetSelectedChannels()
-                    .Where(channel => channel.PageState)
-                    .ToList();
-
-                await SendToneStackAsync(
-                    new[]
-                    {
-                        new SettingsManager.TonePresetStep { Kind = SettingsManager.TONE_PRESET_STEP_KIND_TONE, FrequencyHz = toneA, DurationSeconds = 1.0 },
-                        new SettingsManager.TonePresetStep { Kind = SettingsManager.TONE_PRESET_STEP_KIND_TONE, FrequencyHz = toneB, DurationSeconds = 3.0 }
-                    },
-                    pageTargets,
-                    "QCII TONE",
-                    clearPageStateAfterSend: true,
-                    sendStartSignal: true);
-            }
-        }
 
         /// <summary>
         /// 
@@ -4938,7 +5062,7 @@ namespace dvmconsole
             return scope;
         }
 
-        private void TabManager_Click(object sender, RoutedEventArgs e)
+        private async void TabManager_Click(object sender, RoutedEventArgs e)
         {
             if (Codeplug?.Zones?.Any(zone => !string.IsNullOrWhiteSpace(zone?.Name)) != true)
             {
@@ -4955,7 +5079,7 @@ namespace dvmconsole
                 return;
 
             settingsManager.SaveHiddenResourceZones(tabManagerWindow.HiddenZoneNames);
-            GenerateChannelWidgets();
+            await GenerateChannelWidgets();
         }
 
         private List<TabManagerWindow.ZoneVisibilityItem> BuildTabManagerZoneItems()
@@ -4975,7 +5099,7 @@ namespace dvmconsole
                 .ToList();
         }
 
-        private void ShowHiddenZone_Click(object sender, RoutedEventArgs e)
+        private async void ShowHiddenZone_Click(object sender, RoutedEventArgs e)
         {
             if ((sender as FrameworkElement)?.Tag is not string zoneName || string.IsNullOrWhiteSpace(zoneName))
                 return;
@@ -4988,7 +5112,7 @@ namespace dvmconsole
                 return;
 
             settingsManager.SaveHiddenResourceZones(hiddenZoneNames);
-            GenerateChannelWidgets();
+            await GenerateChannelWidgets();
             SelectResourceTabByName(zoneName);
         }
 
@@ -5009,28 +5133,31 @@ namespace dvmconsole
             }
         }
 
-        private void ApplyImportedSettingsToRuntime()
+        private Task ApplyImportedSettingsToRuntime()
         {
-            menuToggleLockWidgets.IsChecked = settingsManager.LockWidgets;
-            menuSnapCallHistory.IsChecked = settingsManager.SnapCallHistoryToWindow;
-            menuTogglePTTMode.IsChecked = settingsManager.TogglePTTMode;
-            menuTalkPermitTone.IsChecked = settingsManager.TalkPermitTone;
-            menuMuteRxAudioWhileTransmitting.IsChecked = settingsManager.MuteRxAudioWhileTransmitting;
-            menuRetainPatchStateOnStartup.IsChecked = settingsManager.RetainPatchStateOnStartup;
-            menuRestoreSelectedChannels.IsChecked = settingsManager.RestoreSelectedChannelsOnStartup;
-            menuKeepWindowOnTop.IsChecked = settingsManager.KeepWindowOnTop;
-            menuDarkMode.IsChecked = settingsManager.DarkMode;
+            return ReloadResourcesAsync((channels, streams) =>
+            {
+                menuToggleLockWidgets.IsChecked = settingsManager.LockWidgets;
+                menuSnapCallHistory.IsChecked = settingsManager.SnapCallHistoryToWindow;
+                menuTogglePTTMode.IsChecked = settingsManager.TogglePTTMode;
+                menuTalkPermitTone.IsChecked = settingsManager.TalkPermitTone;
+                menuMuteRxAudioWhileTransmitting.IsChecked = settingsManager.MuteRxAudioWhileTransmitting;
+                menuRetainPatchStateOnStartup.IsChecked = settingsManager.RetainPatchStateOnStartup;
+                menuRestoreSelectedChannels.IsChecked = settingsManager.RestoreSelectedChannelsOnStartup;
+                menuKeepWindowOnTop.IsChecked = settingsManager.KeepWindowOnTop;
+                menuDarkMode.IsChecked = settingsManager.DarkMode;
 
-            Topmost = settingsManager.KeepWindowOnTop;
-            UpdateBackground();
-            RefreshToolbarClocks();
-            audioManager.ReloadOutputDevices();
-            ApplyConfiguredInputDevice();
+                Topmost = settingsManager.KeepWindowOnTop;
+                UpdateBackground();
+                RefreshToolbarClocks();
+                audioManager.ReloadOutputDevices();
+                ApplyConfiguredInputDevice();
 
-            if (!string.IsNullOrWhiteSpace(settingsManager.LastCodeplugPath) && File.Exists(settingsManager.LastCodeplugPath))
-                LoadCodeplug(settingsManager.LastCodeplugPath);
-            else
-                GenerateChannelWidgets();
+                if (!string.IsNullOrWhiteSpace(settingsManager.LastCodeplugPath) && File.Exists(settingsManager.LastCodeplugPath))
+                    LoadCodeplugCore(settingsManager.LastCodeplugPath);
+                else
+                    GenerateChannelWidgetsCore(channels, streams);
+            });
         }
 
         /// <summary>
@@ -5043,9 +5170,17 @@ namespace dvmconsole
             var confirmResult = MessageBox.Show("Are you sure to wish to reset console settings?", "Reset Settings", MessageBoxButton.YesNo, MessageBoxImage.Question);
             if (confirmResult == MessageBoxResult.Yes)
             {
-                MessageBox.Show("Settings will be reset after console restart.", "Reset Settings", MessageBoxButton.OK, MessageBoxImage.Information);
-                noSaveSettingsOnClose = true;
-                settingsManager.Reset();
+                try
+                {
+                    settingsManager.Reset();
+                    noSaveSettingsOnClose = true;
+                    MessageBox.Show("Settings will be reset after console restart.", "Reset Settings", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                catch (Exception ex)
+                {
+                    Log.StackTrace(ex, false);
+                    MessageBox.Show("Unable to reset settings. Your saved profile has not been cleared.", "Reset Settings", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
             }
         }
 
@@ -5054,9 +5189,10 @@ namespace dvmconsole
         /// </summary>
         /// <param name="sender"></param>
         /// <param name="e"></param>
-        private void SelectWidgets_Click(object sender, RoutedEventArgs e)
+        private async void SelectWidgets_Click(object sender, RoutedEventArgs e)
         {
-            WidgetSelectionWindow widgetSelectionWindow = new WidgetSelectionWindow();
+            WidgetSelectionWindow widgetSelectionWindow = new WidgetSelectionWindow(
+                settingsManager.ShowSystemStatus, settingsManager.ShowChannels, settingsManager.ShowAlertTones);
             widgetSelectionWindow.Owner = this;
             if (widgetSelectionWindow.ShowDialog() == true)
             {
@@ -5064,7 +5200,7 @@ namespace dvmconsole
                 settingsManager.ShowChannels = widgetSelectionWindow.ShowChannels;
                 settingsManager.ShowAlertTones = widgetSelectionWindow.ShowAlertTones;
 
-                GenerateChannelWidgets();
+                await GenerateChannelWidgets();
                 if (!noSaveSettingsOnClose)
                     settingsManager.SaveSettings();
             }
@@ -5088,10 +5224,12 @@ namespace dvmconsole
                 })
                 .ToList();
 
+            Dictionary<string, SettingsManager.AlertToneScheduleConfig> originalSchedules = settingsManager.GetAlertToneScheduleConfigs()
+                .ToDictionary(schedule => schedule.Id, StringComparer.OrdinalIgnoreCase);
             AlertToneManagerWindow managerWindow = new AlertToneManagerWindow(
                 alertTones,
                 GetAlertToneTabNames(),
-                settingsManager.GetAlertToneScheduleConfigs(),
+                originalSchedules.Values,
                 BuildAlertToneScheduleTargetOptions(),
                 (items, schedules) =>
             {
@@ -5119,9 +5257,23 @@ namespace dvmconsole
                     .ToList();
 
                 settingsManager.SaveAlertToneConfigs(updatedConfigs);
-                settingsManager.SaveAlertToneScheduleConfigs((schedules ?? Array.Empty<AlertToneManagerWindow.AlertToneScheduleManagerItem>())
+                Dictionary<string, SettingsManager.AlertToneScheduleConfig> currentSchedules = settingsManager.GetAlertToneScheduleConfigs()
+                    .ToDictionary(schedule => schedule.Id, StringComparer.OrdinalIgnoreCase);
+                List<SettingsManager.AlertToneScheduleConfig> mergedSchedules = (schedules ?? Array.Empty<AlertToneManagerWindow.AlertToneScheduleManagerItem>())
                     .Where(schedule => updatedConfigs.Any(tone => string.Equals(tone.Id, schedule.AlertToneId, StringComparison.OrdinalIgnoreCase)))
-                    .Select(ToAlertToneScheduleConfig));
+                    .Select(schedule =>
+                    {
+                        originalSchedules.TryGetValue(schedule.Id, out var original);
+                        currentSchedules.TryGetValue(schedule.Id, out var current);
+                        var merged = MergeAlertToneScheduleEdit(schedule, original, current);
+                        schedule.Enabled = merged.Enabled;
+                        schedule.NextRunLocal = merged.NextRunLocal;
+                        schedule.LastRunUtc = merged.LastRunUtc;
+                        return merged;
+                    }).ToList();
+                settingsManager.SaveAlertToneScheduleConfigs(mergedSchedules);
+                originalSchedules = settingsManager.GetAlertToneScheduleConfigs()
+                    .ToDictionary(schedule => schedule.Id, StringComparer.OrdinalIgnoreCase);
                 RefreshAlertToneWidgets();
             })
             {
@@ -5171,6 +5323,26 @@ namespace dvmconsole
                 RepeatMinutes = item?.RepeatMinutes ?? 60.0,
                 LastRunUtc = item?.LastRunUtc
             };
+        }
+
+        /// <summary>
+        /// Merges editor changes without replacing scheduler progress with the opening snapshot.
+        /// </summary>
+        private static SettingsManager.AlertToneScheduleConfig MergeAlertToneScheduleEdit(
+            AlertToneManagerWindow.AlertToneScheduleManagerItem item,
+            SettingsManager.AlertToneScheduleConfig original, SettingsManager.AlertToneScheduleConfig current)
+        {
+            SettingsManager.AlertToneScheduleConfig edited = ToAlertToneScheduleConfig(item);
+            edited.LastRunUtc = current?.LastRunUtc;
+            if (original != null && current != null)
+            {
+                bool rescheduled = edited.NextRunLocal != original.NextRunLocal;
+                if (edited.Enabled == original.Enabled && !rescheduled)
+                    edited.Enabled = current.Enabled;
+                if (!rescheduled)
+                    edited.NextRunLocal = current.NextRunLocal;
+            }
+            return edited;
         }
 
         private void TonePresets_Click(object sender, RoutedEventArgs e)
@@ -5238,12 +5410,12 @@ namespace dvmconsole
                 .Select(ToTonePresetConfig));
         }
 
-        private async Task SendTonePresetManagerItemAsync(
+        private async Task<bool> SendTonePresetManagerItemAsync(
             TonePresetManagerWindow.TonePresetManagerItem item,
             TonePresetManagerWindow.TonePresetTargetItem target)
         {
             SettingsManager.TonePresetConfig preset = ToTonePresetConfig(item);
-            await SendToneStackAsync(
+            return await SendToneStackAsync(
                 preset.Steps,
                 target?.Channels ?? Array.Empty<ChannelBox>(),
                 "TONE PRESET",
@@ -5332,12 +5504,12 @@ namespace dvmconsole
                 .Select(ToDtmfPresetConfig));
         }
 
-        private async Task SendDtmfPresetManagerItemAsync(
+        private async Task<bool> SendDtmfPresetManagerItemAsync(
             DtmfPresetManagerWindow.DtmfPresetManagerItem item,
             DtmfPresetManagerWindow.DtmfPresetTargetItem target)
         {
             SettingsManager.DtmfPresetConfig preset = ToDtmfPresetConfig(item);
-            await SendDtmfStackAsync(
+            return await SendDtmfStackAsync(
                 preset.Steps,
                 target?.Channels ?? Array.Empty<ChannelBox>(),
                 "DTMF TONE",
@@ -5900,7 +6072,15 @@ namespace dvmconsole
                     return;
 
                 if (IsFneSystemConnected(system.Name) && cpgChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
-                    fne.SendP25TDU(uint.Parse(system.Rid), uint.Parse(cpgChannel.Tgid), false);
+                {
+                    if (e.TxStreamId != 0)
+                        EndP25Transmission(e, fne, cpgChannel, system, uint.Parse(cpgChannel.GetSourceRid(system)), e.TxStreamId);
+                    else
+                    {
+                        try { fne.SendP25TDU(uint.Parse(system.Rid), uint.Parse(cpgChannel.Tgid), false); }
+                        catch (Exception ex) { Log.WriteWarning($"Page release failed for {e.ChannelName}: {ex.Message}"); }
+                    }
+                }
                 else if (!IsFneSystemConnected(system.Name))
                     Log.WriteWarning($"Page TDU end skipped for {e.ChannelName}; FNE system '{system.Name}' is disconnected.");
             }
@@ -5957,8 +6137,6 @@ namespace dvmconsole
             if (!e.IsSelected && e.PttState)
                 return;
 
-            FneUtils.Memset(e.mi, 0x00, P25Defines.P25_MI_LENGTH);
-
             uint srcId = uint.Parse(cpgChannel.GetSourceRid(system));
             uint dstId = uint.Parse(cpgChannel.Tgid);
 
@@ -5979,6 +6157,14 @@ namespace dvmconsole
                     current.VolumeMeterLevel = 0;
                 }))
                     return;
+
+                if (!ValidateP25Transmit(cpgChannel, e))
+                {
+                    e.PttState = false;
+                    ResetChannel(e);
+                    e.VolumeMeterLevel = 0;
+                    return;
+                }
 
                 EnsureAudioInputCaptureHealthy("channel PTT start");
                 ApplyRxPlaybackMuteForTransmitStart();
@@ -6006,7 +6192,7 @@ namespace dvmconsole
                 if (IsFneSystemConnected(system.Name))
                 {
                     if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
-                        fne.SendP25TDU(srcId, dstId, false);
+                        EndP25Transmission(e, fne, cpgChannel, system, srcId, e.TxStreamId);
                     else if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.DMR)
                         EndDmrTransmission(e);
                 }
@@ -6523,7 +6709,8 @@ namespace dvmconsole
         /// <summary>
         /// Resolves patch talkgroup state from existing channel widgets.
         /// </summary>
-        /// <param name="channelName"></param>
+        /// <param name="systemName">Configured system name.</param>
+        /// <param name="tgid">Talkgroup ID within that system.</param>
         /// <returns></returns>
         private PatchGroupsWindow.PatchTalkgroupState ResolvePatchTalkgroupState(string systemName, string tgid)
         {
@@ -6607,6 +6794,7 @@ namespace dvmconsole
             Dictionary<string, List<SettingsManager.PatchTalkgroupMember>> multiSelectMemberships = FilterMultiSelectMemberships(memberships);
 
             patchManager.ApplyMemberships(patchMemberships, patchGroupModes);
+            PublishActiveGroups(publishImmediately: true, reason: "memberships committed");
             SynchronizeActivePatchReceiveStreams();
             UpdatePatchMemberIndicators(FilterPatchMemberships(memberships), patchGroupEnabledStates);
             UpdateMultiSelectIndicators(multiSelectMemberships);
@@ -6646,6 +6834,7 @@ namespace dvmconsole
         {
             patchGroupModes = new Dictionary<string, bool>(modes ?? new Dictionary<string, bool>(), StringComparer.OrdinalIgnoreCase);
             patchManager.ApplyMemberships(FilterPatchMemberships(currentPatchMemberships, patchGroupEnabledStates), patchGroupModes);
+            PublishActiveGroups(publishImmediately: false, reason: "group modes changed");
             SynchronizeActivePatchReceiveStreams();
         }
 
@@ -6656,6 +6845,7 @@ namespace dvmconsole
         {
             patchGroupEnabledStates = new Dictionary<string, bool>(states ?? new Dictionary<string, bool>(), StringComparer.OrdinalIgnoreCase);
             patchManager.ApplyMemberships(FilterPatchMemberships(currentPatchMemberships, patchGroupEnabledStates), patchGroupModes);
+            PublishActiveGroups(publishImmediately: true, reason: "group enabled states changed");
             SynchronizeActivePatchReceiveStreams();
             UpdatePatchMemberIndicators(FilterPatchMemberships(currentPatchMemberships), patchGroupEnabledStates);
         }
@@ -6784,7 +6974,8 @@ namespace dvmconsole
         }
 
         /// <summary>
-        /// Updates channel resource badges indicating patch group membership.
+        /// Updates channel resource badges indicating patch group membership, both local and as reported by the
+        /// FNE patch status registry.
         /// </summary>
         /// <param name="memberships"></param>
         private void UpdatePatchMemberIndicators(
@@ -6793,6 +6984,7 @@ namespace dvmconsole
         {
             HashSet<string> patchMembers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             HashSet<string> activePatchMembers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<PatchStatusService.RegistryView> registries = patchStatusService?.GetRegistryViews() ?? new List<PatchStatusService.RegistryView>();
 
             enabledStates ??= new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
@@ -6820,7 +7012,16 @@ namespace dvmconsole
                     }
 
                     string channelKey = BuildPatchTargetKey(channel.ResourceSystemName, channel.DstId);
-                    channel.SetPatchMembershipIndicator(patchMembers.Contains(channelKey), activePatchMembers.Contains(channelKey));
+                    List<RegistryPatch> registryPatches = FindRegistryPatches(channel, registries);
+                    bool isMember = patchMembers.Contains(channelKey);
+                    bool isActive = activePatchMembers.Contains(channelKey);
+                    bool isPatchedRemotely = registryPatches.Count > 0;
+
+                    // local membership and remote (registry) patches are kept apart so the card can show the remote
+                    // patch icon when only another console has this resource patched
+                    channel.SetPatchMembershipIndicator(isMember, isActive,
+                        isMember || isPatchedRemotely ? BuildPatchIndicatorToolTip(channel, memberships, enabledStates, registryPatches) : null,
+                        isPatchedRemotely);
                 }
 
             }
@@ -6942,6 +7143,9 @@ namespace dvmconsole
                 if (!ValidateTalkgroupAvailability(fne, cpgChannel))
                     continue;
 
+                if (!ValidateP25Transmit(cpgChannel, channelBox))
+                    continue;
+
                 if (channelBox.TxStreamId != 0)
                 {
                     Log.WriteWarning($"({system.Name}) {cpgChannel.GetChannelMode().ToString().ToUpperInvariant()} Traffic *CALL START     * TGID {tgid} skipped for Patch PTT; channel already has active stream {channelBox.TxStreamId}.");
@@ -6954,7 +7158,6 @@ namespace dvmconsole
                     clearedRxPlaybackForTransmit = true;
                 }
 
-                FneUtils.Memset(channelBox.mi, 0x00, P25Defines.P25_MI_LENGTH);
                 channelBox.TxStreamId = fne.NewStreamId();
                 StartOperatorPtt(channelBox);
                 channelBox.PatchForwardingTxState = true;
@@ -7069,7 +7272,8 @@ namespace dvmconsole
             if (IsFneSystemConnected(session.CodeplugSystem.Name))
             {
                 if (session.CodeplugChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
-                    session.Fne.SendP25TDU(session.SourceId, dstId, false);
+                    EndP25Transmission(session.Channel, session.Fne, session.CodeplugChannel,
+                        session.CodeplugSystem, session.SourceId, session.StreamId, discardPending: session.Channel.PttTimedOut);
                 else if (session.CodeplugChannel.GetChannelMode() == Codeplug.ChannelMode.DMR)
                     EndDmrTransmission(session.Channel);
             }
@@ -7200,6 +7404,20 @@ namespace dvmconsole
                 return 0;
             }
 
+            // Forwarding can only acquire an idle card, never borrow another sender's stream.
+            if (channelBox.TxStreamId != 0 || channelBox.PttState || channelBox.PatchForwardingTxState ||
+                channelBox.PageState || channelBox.HoldState || channelBox.IsReceiving ||
+                !channelBox.AnalogEndTask.IsCompleted || !channelBox.DmrEndTask.IsCompleted || !channelBox.NxdnEndTask.IsCompleted)
+                return 0;
+            lock (toneTransmitSync)
+            {
+                if (activeToneTransmitCancels.ContainsKey(GetToneTransmitKey(channelBox)))
+                    return 0;
+            }
+
+            if (!ValidateP25Transmit(cpgChannel, channelBox))
+                return 0;
+
             if (!ValidateFneConnectionAvailable(system.Name, channelBox, null, showWarning: false))
             {
                 Log.WriteWarning($"Patch forward target blocked: {channelBox.ChannelName} ({systemName} TG {tgid}) is disconnected from the FNE.");
@@ -7218,21 +7436,34 @@ namespace dvmconsole
                 return 0;
             }
 
-            // Patch forwarding takes channel out of receive presentation state.
-            channelBox.IsReceiving = false;
-            channelBox.IsReceivingEncrypted = false;
+            if (!uint.TryParse(cpgChannel.Tgid, out uint dstId))
+                return 0;
+            uint streamId = fne.NewStreamId();
+            if (streamId == 0)
+                return 0;
+
+            channelBox.TxStreamId = streamId;
+            channelBox.PatchForwardStreamId = streamId;
             channelBox.PatchForwardingTxState = true;
             channelBox.VolumeMeterLevel = 0;
+            try
+            {
+                if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
+                    fne.SendP25TDU(sourceId, dstId, true, streamId);
 
-            if (channelBox.TxStreamId == 0)
-                channelBox.TxStreamId = fne.NewStreamId();
-
-            uint dstId = uint.Parse(cpgChannel.Tgid);
-            if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
-                fne.SendP25TDU(sourceId, dstId, true);
-
-            Log.WriteLine($"Patch forward started: {channelBox.ChannelName} ({systemName} TG {tgid}) stream {channelBox.TxStreamId}, source {sourceId}.");
-            return channelBox.TxStreamId;
+                Log.WriteLine($"Patch forward started: {channelBox.ChannelName} ({systemName} TG {tgid}) stream {streamId}, source {sourceId}.");
+                return streamId;
+            }
+            catch (Exception ex)
+            {
+                Log.WriteWarning($"Patch forward start failed for {channelBox.ChannelName}: {ex.Message}");
+                if (channelBox.TxStreamId == streamId && channelBox.PatchForwardStreamId == streamId)
+                {
+                    channelBox.PatchForwardingTxState = false;
+                    ResetChannel(channelBox);
+                }
+                return 0;
+            }
         }
 
         /// <summary>
@@ -7251,28 +7482,30 @@ namespace dvmconsole
         /// </summary>
         private void EndPatchForward(string systemName, string tgid, uint streamId, uint sourceId)
         {
-            if (!TryResolvePatchEndpoint(systemName, tgid, out ChannelBox channelBox, out Codeplug.Channel cpgChannel, out Codeplug.System system, out PeerSystem fne))
-                return;
-            if (channelBox.TxStreamId == 0 || channelBox.TxStreamId != streamId)
+            bool hasEndpoint = TryResolvePatchEndpoint(systemName, tgid, out ChannelBox channelBox, out Codeplug.Channel cpgChannel, out Codeplug.System system, out PeerSystem fne);
+            if (channelBox == null || streamId == 0 || channelBox.TxStreamId != streamId || channelBox.PatchForwardStreamId != streamId)
                 return;
 
-            uint dstId = uint.Parse(cpgChannel.Tgid);
-            if (IsFneSystemConnected(system.Name))
+            try
             {
-                if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
-                    fne.SendP25TDU(sourceId, dstId, false);
-                else if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.DMR)
-                    EndDmrTransmission(channelBox);
+                if (hasEndpoint && IsFneSystemConnected(system.Name))
+                {
+                    if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
+                        EndP25Transmission(channelBox, fne, cpgChannel, system, sourceId, streamId);
+                    else if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.DMR)
+                        EndDmrTransmission(channelBox);
+                }
+                else
+                {
+                    Log.WriteWarning($"Patch forward call end skipped for {channelBox.ChannelName}; FNE system '{systemName}' is disconnected.");
+                }
             }
-            else
+            finally
             {
-                Log.WriteWarning($"Patch forward call end skipped for {channelBox.ChannelName}; FNE system '{system.Name}' is disconnected.");
-            }
-
-            if (!IsPatchPttTargetActive(systemName, tgid))
                 channelBox.PatchForwardingTxState = false;
-            ResetChannel(channelBox);
-            channelBox.VolumeMeterLevel = 0;
+                ResetChannel(channelBox);
+                channelBox.VolumeMeterLevel = 0;
+            }
         }
 
         /// <summary>
@@ -7292,13 +7525,14 @@ namespace dvmconsole
         /// <summary>
         /// Sends forwarded PCM audio to destination member.
         /// </summary>
-        private void SendPatchForwardAudio(string systemName, string tgid, byte[] pcm, uint sourceId)
+        private void SendPatchForwardAudio(string systemName, string tgid, byte[] pcm, uint sourceId, uint streamId)
         {
             if (!TryResolvePatchEndpoint(systemName, tgid, out ChannelBox channelBox, out Codeplug.Channel cpgChannel, out Codeplug.System system, out PeerSystem fne))
                 return;
-            if (!IsGroupTransmitAllowed(channelBox) || channelBox.TxStreamId == 0)
+            if (!IsGroupTransmitAllowed(channelBox) || streamId == 0 ||
+                channelBox.TxStreamId != streamId || channelBox.PatchForwardStreamId != streamId)
                 return;
-            if (!IsFneSystemConnected(system.Name))
+            if (isReloadingResources || isShuttingDown || !IsFneSystemConnected(system.Name))
                 return;
 
             if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.P25)
@@ -7306,23 +7540,23 @@ namespace dvmconsole
             else if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.DMR)
                 DMREncodeAudioFrame(pcm, fne, channelBox, cpgChannel, system, sourceId);
             else if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.NXDN)
-                NXDNEncodeAudioFrame(pcm, fne, channelBox, cpgChannel, system, sourceId);
+                NXDNEncodeAudioFrame(pcm, fne, channelBox, cpgChannel, system, sourceId, expectedStreamId: streamId);
             else if (cpgChannel.GetChannelMode() == Codeplug.ChannelMode.Analog)
-                AnalogEncodeAudioFrame(pcm, fne, channelBox, cpgChannel, system, sourceId);
+                AnalogEncodeAudioFrame(pcm, fne, channelBox, cpgChannel, system, sourceId, expectedStreamId: streamId);
         }
 
         /// <summary>
         /// UI-thread wrapper for patch forward audio sends.
         /// </summary>
-        private void SendPatchForwardAudioOnUiThread(string systemName, string tgid, byte[] pcm, uint sourceId)
+        private void SendPatchForwardAudioOnUiThread(string systemName, string tgid, byte[] pcm, uint sourceId, uint streamId)
         {
             if (Dispatcher.CheckAccess())
             {
-                SendPatchForwardAudio(systemName, tgid, pcm, sourceId);
+                SendPatchForwardAudio(systemName, tgid, pcm, sourceId, streamId);
                 return;
             }
 
-            Dispatcher.Invoke(() => SendPatchForwardAudio(systemName, tgid, pcm, sourceId));
+            Dispatcher.Invoke(() => SendPatchForwardAudio(systemName, tgid, pcm, sourceId, streamId));
         }
 
         /// <summary>
@@ -7350,7 +7584,7 @@ namespace dvmconsole
         }
 
         /// <summary>
-        /// Activates Global PTT after a click or keyboard shortcut
+        /// Begins moving the system-status widget using the shared layout drag handler.
         /// </summary>
         /// <param name="sender"></param>
         /// <param name="e"></param>
@@ -7643,6 +7877,8 @@ namespace dvmconsole
                 keyStatusWindow.Closed += (_, _) => keyStatusWindow = null;
                 keyStatusWindow.Show();
             }
+            else
+                keyStatusWindow.RefreshKeyStatus();
 
             if (keyStatusWindow.WindowState == WindowState.Minimized)
                 keyStatusWindow.WindowState = WindowState.Normal;
@@ -7716,7 +7952,8 @@ namespace dvmconsole
         /// <param name="e"></param>
         private void PatchGroups_Click(object sender, RoutedEventArgs e)
         {
-            if (Codeplug?.Groups?.Any(pg => !string.IsNullOrWhiteSpace(pg?.Name)) != true)
+            if (Codeplug?.Groups?.Any(pg => !string.IsNullOrWhiteSpace(pg?.Name) &&
+                (pg.IsPatchGroup() || pg.IsMultiselectGroup())) != true)
                 return;
 
             patchGroupsWindow.Owner = this;
@@ -7762,17 +7999,5 @@ namespace dvmconsole
             });
         }
 
-        /** Keyboard Shortcuts */
-
-        /// <summary>
-        /// Toggles the fallback used when no Ctrl-click primary resource is selected.
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-        /// <exception cref="NotImplementedException"></exception>
-        private void ToggleGlobalPTTAllChannels_Click(object sender, RoutedEventArgs e)
-        {
-            settingsManager.GlobalPTTKeysAllChannels = !settingsManager.GlobalPTTKeysAllChannels;
-        }
     } // public partial class MainWindow : Window
 } // namespace dvmconsole

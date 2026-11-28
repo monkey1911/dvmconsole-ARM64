@@ -25,7 +25,7 @@ namespace dvmconsole
     /// AMBE.DLL is a 32-bit x86 software vocoder library. x86 builds call it in-process; x64 and ARM64
     /// builds call it through the AmbeHost.exe helper process (see <see cref="AmbeHostClient"/>).
     /// </remarks>
-    public class AmbeVocoder
+    public class AmbeVocoder : IDisposable
     {
         private const int MBE_SAMPLES_LENGTH = 160;
         private const short NO_BIT_STEAL = 0;
@@ -121,6 +121,16 @@ namespace dvmconsole
 
         private MBEInterleaver interleaver;
 
+        /// <summary>Releases the native interleaver owned by this external-vocoder adapter.</summary>
+        public void Dispose()
+        {
+            interleaver?.Dispose();
+            // also release this vocoder's state in the AmbeHost helper, if it has one
+            host?.QueueDestroy(hostId);
+            host = null;
+            GC.SuppressFinalize(this);
+        }
+
         /*
         ** Properties
         */
@@ -190,14 +200,12 @@ namespace dvmconsole
             if (fullRate)
             {
                 this.mode = AmbeMode.FULL_RATE;
-                this.interleaver = new MBEInterleaver(MBE_MODE.IMBE_88BIT);
                 this.frameLengthInBits = 88;
                 this.frameLengthInBytes = 11;
             }
             else
             {
                 this.mode = AmbeMode.HALF_RATE;
-                this.interleaver = new MBEInterleaver(MBE_MODE.DMR_AMBE);
                 this.frameLengthInBits = 49;
                 this.frameLengthInBytes = 7;
             }
@@ -229,6 +237,9 @@ namespace dvmconsole
                 fixed (byte* state = encoderState)
                     ambe_init_enc((IntPtr)state, (short)mode, 1);
             }
+
+            // Acquire the owned native interleaver only after AMBE initialization succeeds.
+            this.interleaver = new MBEInterleaver(fullRate ? MBE_MODE.IMBE_88BIT : MBE_MODE.DMR_AMBE);
         }
 
         /// <summary>
@@ -251,36 +262,6 @@ namespace dvmconsole
                     if (processed < lengthBits)
                     {
                         codewordBits[bitPtr] = (short)((codeword[bytePtr] >> ((byte)j & 0x1F)) & 1);
-                        bitPtr++;
-                    }
-
-                    processed++;
-                }
-
-                bytePtr++;
-            }
-        }
-
-        /// <summary>
-        /// Helper to unpack the codeword bytes into codeword bits for use with the AMBE decoder.
-        /// </summary>
-        /// <remarks><see cref="byte"/> output bits array.</remarks>
-        /// <param name="codewordBits">Codeword bits.</param>
-        /// <param name="codeword">Codeword bytes.</param>
-        /// <param name="lengthBytes">Length of codeword in bytes.</param>
-        /// <param name="lengthBits">Length of codeword in bits.</param>
-        private void unpackBytesToBits(out byte[] codewordBits, byte[] codeword, int lengthBytes, int lengthBits)
-        {
-            codewordBits = new byte[this.frameLengthInBits * 2];
-
-            int processed = 0, bitPtr = 0, bytePtr = 0;
-            for (int i = 0; i < lengthBytes; i++)
-            {
-                for (int j = 7; -1 < j; j--)
-                {
-                    if (processed < lengthBits)
-                    {
-                        codewordBits[bitPtr] = (byte)((codeword[bytePtr] >> ((byte)j & 0x1F)) & 1);
                         bitPtr++;
                     }
 

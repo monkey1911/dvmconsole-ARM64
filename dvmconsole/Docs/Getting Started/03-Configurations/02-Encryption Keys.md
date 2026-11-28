@@ -2,7 +2,12 @@
 
 Encryption keys allow the console to decrypt and transmit encrypted voice traffic when supported by the connected FNE system.
 
-The console can load local traffic keys from an encrypted `.ekc` container created with [DVMProject KFDEKC](https://github.com/DVMProject/kfdekc). Clear YAML key files are no longer supported, including files renamed to `.ekc`.
+The console supports encrypted `.ekc` containers from both tools:
+
+- [DVMProject KFDEKC](https://github.com/DVMProject/kfdekc)
+- [KFDtool (omahacommsys)](https://github.com/omahacommsys/KFDtool)
+
+Both formats use the same `keyFile` setting and password prompt in Console. Clear YAML key files are no longer supported, including files renamed to `.ekc`.
 
 ---
 
@@ -28,7 +33,7 @@ keyFile: 'Keys.ekc'
 
 Relative paths resolve beside the codeplug. On first use, Console asks for the container password in a masked dialog. The password is saved only as a Windows DPAPI-protected blob for the current Windows account, under `EkcCredentials` in the Console AppData profile. It is not stored in the codeplug or `UserSettings.json`.
 
-If the password changes or Windows cannot open the saved credential, Console asks again. Cancel continues without local keys; FNE key requests remain available. Reload the codeplug to retry or to load edits made in KFDEKC. To forget saved passwords, close Console and remove the relevant profile's `EkcCredentials` folder.
+If the password changes or Windows cannot open the saved credential, Console asks again. Cancel continues without local keys; FNE key requests remain available. Reload the codeplug to retry or to load edits made in either container tool. To forget saved passwords, close Console and remove the relevant profile's `EkcCredentials` folder.
 
 Create traffic encryption keys (TEKs), matching the channel algorithm and key ID:
 
@@ -59,11 +64,14 @@ algo: "aes"
 Supported P25 `algo` values include:
 
 - `aes`
+- `aes256` (alias for `aes`)
 - `des`
 - `arc4`
 - `none`
 
-For P25, if `keyId` is blank or zero, the channel transmits clear. This does not prevent secure receive when the incoming key is available. DMR and NXDN encrypted channels instead block TX when the key configuration is invalid; they never silently fall back to clear.
+For encrypted P25, `keyId` must be hexadecimal from `1` through `FFFF` (an optional `0x` prefix is accepted). Unknown algorithms and missing, zero, or malformed key IDs produce a codeplug warning and block TX, including group PTT, tones, and patch forwarding. The SELECT toggle cannot bypass invalid configuration.
+
+For intentionally clear P25 channels, use `algo: "none"` or omit `algo`. If an older codeplug used `keyId: 0` or a blank key ID with an encrypted algorithm to transmit clear, change its algorithm to `none`. Valid selectable-encryption channels can still deliberately transmit clear. Secure receive continues using the incoming algorithm and key ID, independently of these TX settings.
 
 NXDN supports `ehr` (15-bit scrambling), `des`, and `aes` (AES-256). EKC algorithm IDs match the FNE key service, not the NXDN wire cipher IDs. See **NXDN** for key sizes and FNE key-service behavior.
 
@@ -128,6 +136,6 @@ If an encrypted channel does not decrypt correctly:
 # Safety Notes
 
 - Protect the EKC container and your Windows account. DPAPI is not protection against software already running as your account.
-- Migrate old clear keys into KFDEKC and securely retire the old files yourself; Console does not delete personal key files.
+- Migrate old clear keys into a supported encrypted container and securely retire the old files yourself; Console does not delete personal key files.
 - Do not commit operational key material to source control.
 - Use test keys for development environments.
