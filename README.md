@@ -28,7 +28,7 @@ Use Console to select talkgroups, transmit with push-to-talk (PTT), send alert t
 ## What You Need
 
 - Windows 10 or newer
-- The **.NET 10 Desktop Runtime** matching your Console download: x86 or x64. The regular .NET Runtime or ASP.NET Core Runtime alone is not enough.
+- The **.NET 10 Desktop Runtime** matching your Console download: x86, x64 or ARM64. The regular .NET Runtime or ASP.NET Core Runtime alone is not enough.
 - Speakers or a headset, plus a microphone for transmitting
 - Access to a compatible DVM FNE and a codeplug with your assigned connection details, peer ID, radio ID, and talkgroups. Ask your network administrator if you do not have these.
 
@@ -45,11 +45,19 @@ Local encryption keys and RID aliases are optional. For local keys, use an encry
 
 ### Windows on ARM64
 
-1. Build dvmvocoder for ARM64 (`cmake -S dvmvocoder -B build -A ARM64` then `cmake --build build --config Release`).
-2. Copy the resulting `libvocoder.dll` to `dvmconsole\Native\ARM64\` (it is copied next to the exe on build and publish).
-3. Select "ARM64" as the platform in Visual Studio, or run `dotnet publish dvmconsole\DVMConsole.csproj -c Release -r win-arm64 --self-contained true`.
+This fork also builds Console for Windows on ARM64 (`DVMConsole-<version>-win-ARM64.zip`, with the ARM64 .NET 10 Desktop Runtime). To build it yourself:
 
-The external AMBE.DLL (DVSI USB-3000) interface is 32-bit x86 only and is automatically disabled in ARM64 and x64 builds, even if the DLL is present.
+1. Build dvmvocoder for ARM64: `cmake -S dvmvocoder -B build -A ARM64` then `cmake --build build --config Release`.
+2. Package it: `./scripts/Publish-Release.ps1 -Architecture ARM64 -VocoderSourceDirectory build/Release`, adding `-AmbeHostPath path\to\AmbeHost.exe` to include the AMBE helper below. For a build in Visual Studio, copy `libvocoder.dll` to `dvmconsole\Native\ARM64\` and select the ARM64 platform.
+
+### External AMBE vocoder on x64 and ARM64
+
+`AMBE.DLL` is a 32-bit x86 software vocoder library, so x64 and ARM64 builds cannot load it directly. Those builds use it through `AmbeHost.exe`, a small 32-bit x86 helper (source in `tools/AmbeHost`) that loads `AMBE.DLL` and serves encode/decode requests over a named pipe. On Windows on ARM the helper runs under the built-in x86 emulation.
+
+1. Build the helper as 32-bit x86: `cmake -S tools/AmbeHost -B build-ambehost -A Win32` then `cmake --build build-ambehost --config Release`.
+2. Put `AmbeHost.exe` and your own `AMBE.DLL` next to `DVMConsole.exe`.
+
+x86 builds keep loading `AMBE.DLL` in-process and do not need the helper. If either file is missing, the console uses the built-in software vocoder. `AMBE.DLL` is proprietary and is not distributed with this project.
 
 ## Documentation
 

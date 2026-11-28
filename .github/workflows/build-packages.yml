@@ -5,7 +5,9 @@ name: Build Console packages
 
 on:
   push:
-    branches: ['r*_dev']
+    branches: ['r*_dev', 'dev']
+  pull_request:
+    branches: ['dev', 'main']
   workflow_dispatch:
     inputs:
       stable_release:
@@ -27,7 +29,7 @@ env:
 jobs:
   package:
     name: Windows ${{ matrix.architecture }}
-    runs-on: windows-2022
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -35,8 +37,16 @@ jobs:
         include:
           - architecture: x86
             cmake_platform: Win32
+            runner: windows-2022
+            ambe_host: false
           - architecture: x64
             cmake_platform: x64
+            runner: windows-2022
+            ambe_host: true
+          - architecture: ARM64
+            cmake_platform: ARM64
+            runner: windows-11-arm
+            ambe_host: true
     defaults:
       run:
         shell: pwsh
@@ -77,9 +87,24 @@ jobs:
           cmake --build artifacts/vocoder-build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Vocoder build failed.' }
 
+      # x64 and ARM64 can't load the 32-bit AMBE.DLL, so they ship the x86 AmbeHost.exe helper.
+      - name: Build AmbeHost helper (x86) and test it with the AMBE.DLL stand-in
+        if: matrix.ambe_host
+        run: |
+          cmake -S tools/AmbeHost -B artifacts/ambehost-build -A Win32 -DAMBEHOST_BUILD_TEST_STUB=ON
+          if ($LASTEXITCODE -ne 0) { throw 'AmbeHost configure failed.' }
+          cmake --build artifacts/ambehost-build --config Release
+          if ($LASTEXITCODE -ne 0) { throw 'AmbeHost build failed.' }
+          $test = New-Item -ItemType Directory -Path artifacts/ambehost-test
+          Copy-Item artifacts/ambehost-build/Release/AmbeHost.exe, artifacts/ambehost-build/Release/AMBE.dll -Destination $test
+          dotnet run --project tools/AmbeHost/test/AmbeHostTest -c Release -- $test
+          if ($LASTEXITCODE -ne 0) { throw 'AmbeHost test failed.' }
+
       - name: Publish and validate Console package
         run: |
-          ./scripts/Publish-Release.ps1 -Architecture '${{ matrix.architecture }}' -VocoderSourceDirectory "$env:GITHUB_WORKSPACE/artifacts/vocoder-build/Release" -OutputDirectory "$env:GITHUB_WORKSPACE/artifacts/packages/win-${{ matrix.architecture }}"
+          $ambeHost = @()
+          if ('${{ matrix.ambe_host }}' -eq 'true') { $ambeHost = @('-AmbeHostPath', "$env:GITHUB_WORKSPACE/artifacts/ambehost-build/Release/AmbeHost.exe") }
+          ./scripts/Publish-Release.ps1 -Architecture '${{ matrix.architecture }}' -VocoderSourceDirectory "$env:GITHUB_WORKSPACE/artifacts/vocoder-build/Release" -OutputDirectory "$env:GITHUB_WORKSPACE/artifacts/packages/win-${{ matrix.architecture }}" @ambeHost
 
       - name: Include native source and build revisions
         run: |
@@ -138,7 +163,7 @@ jobs:
           $version = (Get-Content "packages/DVMConsole-win-x86-$env:GITHUB_SHA/release-version.txt" -Raw).Trim()
           if ($version -cnotmatch '^R[0-9]{2}A[0-9]{2}$') { throw 'Invalid Console release version.' }
           $release = New-Item -ItemType Directory -Path release-assets
-          foreach ($architecture in @('x86', 'x64')) {
+          foreach ($architecture in @('x86', 'x64', 'ARM64')) {
             $package = "packages/DVMConsole-win-$architecture-$env:GITHUB_SHA"
             if ((Get-Content "$package/release-version.txt" -Raw).Trim() -cne $version) { throw 'Package versions do not match.' }
             foreach ($file in @("DVMConsole-$version-win-$architecture.zip", "DVMConsole-$version-win-$architecture.zip.sha256")) {
@@ -173,7 +198,7 @@ jobs:
           @(
             $notice
             ''
-            "Download DVMConsole-$version-win-x86.zip or DVMConsole-$version-win-x64.zip and extract the complete ZIP."
+            "Download DVMConsole-$version-win-x86.zip, DVMConsole-$version-win-x64.zip or DVMConsole-$version-win-ARM64.zip and extract the complete ZIP."
             'Install the matching .NET 10 Desktop Runtime. The native vocoder is included.'
             'Checksums, build revisions, and native vocoder source are attached separately.'
             ''
