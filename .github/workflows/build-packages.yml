@@ -38,14 +38,18 @@ jobs:
           - architecture: x86
             cmake_platform: Win32
             runner: windows-2022
+            cmake_generator: Visual Studio 17 2022
             ambe_host: false
           - architecture: x64
             cmake_platform: x64
             runner: windows-2022
+            cmake_generator: Visual Studio 17 2022
             ambe_host: true
           - architecture: ARM64
             cmake_platform: ARM64
             runner: windows-11-arm
+            # this image's Visual Studio isn't 2022: let CMake pick the installed one
+            cmake_generator: ''
             ambe_host: true
     defaults:
       run:
@@ -82,7 +86,9 @@ jobs:
 
       - name: Build matching native vocoder
         run: |
-          cmake -S artifacts/dvmvocoder -B artifacts/vocoder-build -G "Visual Studio 17 2022" -A '${{ matrix.cmake_platform }}' -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          $generator = @()
+          if ('${{ matrix.cmake_generator }}') { $generator = @('-G', '${{ matrix.cmake_generator }}') }
+          cmake -S artifacts/dvmvocoder -B artifacts/vocoder-build @generator -A '${{ matrix.cmake_platform }}' -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           if ($LASTEXITCODE -ne 0) { throw 'Vocoder configure failed.' }
           cmake --build artifacts/vocoder-build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Vocoder build failed.' }
@@ -102,8 +108,8 @@ jobs:
 
       - name: Publish and validate Console package
         run: |
-          $ambeHost = @()
-          if ('${{ matrix.ambe_host }}' -eq 'true') { $ambeHost = @('-AmbeHostPath', "$env:GITHUB_WORKSPACE/artifacts/ambehost-build/Release/AmbeHost.exe") }
+          $ambeHost = @{}
+          if ('${{ matrix.ambe_host }}' -eq 'true') { $ambeHost.AmbeHostPath = "$env:GITHUB_WORKSPACE/artifacts/ambehost-build/Release/AmbeHost.exe" }
           ./scripts/Publish-Release.ps1 -Architecture '${{ matrix.architecture }}' -VocoderSourceDirectory "$env:GITHUB_WORKSPACE/artifacts/vocoder-build/Release" -OutputDirectory "$env:GITHUB_WORKSPACE/artifacts/packages/win-${{ matrix.architecture }}" @ambeHost
 
       - name: Include native source and build revisions
